@@ -34,6 +34,7 @@ from icelake.identity.aliases import (
 )
 from icelake.identity.guards import SubjectGate
 from icelake.ingest.context_builder import build_extraction_context
+from icelake.ingest.dialogue import Dialogue, reply_parents
 from icelake.ingest.executor import CommitSummary, FactCommitter
 from icelake.ingest.extraction import ExtractionResult, FactExtractor
 from icelake.ingest.gates import batch_worth_extracting, normalize_text
@@ -42,7 +43,7 @@ from icelake.ingest.retries import RetryState, after_failure, read_retry, save_r
 from icelake.ingest.roster import Roster
 from icelake.models.admin import BudgetStep
 from icelake.models.events import BatchCompleted, ExtractionFailed
-from icelake.models.facts import FactRecord, SourceRef, SourceRole
+from icelake.models.facts import FactRecord
 from icelake.models.identity import AliasSource
 from icelake.models.operations import ProposedFact, ReconcileDecision, ReconcileKind
 from icelake.ports.clock import Clock, IdGen
@@ -92,39 +93,6 @@ def _extract_skip_reason(
 def _window_sort_key(message: StoredMessage) -> str:
     """Monotonic window ordering key: ISO timestamp + id tiebreak."""
     return f"{message.created_at.isoformat()}|{message.message_id}"
-
-
-def _build_source_refs(messages: tuple[StoredMessage, ...]) -> tuple[SourceRef, ...]:
-    """Snapshot every claimed message into a frozen citation ref."""
-    return tuple(
-        SourceRef(
-            message_id=message.source_message_id or message.message_id,
-            observation_id=message.message_id,
-            revision=message.source_revision,
-            channel_id=message.channel_id,
-            guild_id=message.guild_id,
-            author_id=message.author_id,
-            author_name=message.author_display_name or message.author_username,
-            content_snippet=message.content[:4000],
-            created_at=message.source_created_at or message.created_at,
-            role=SourceRole.SUPPORTING,
-        )
-        for message in messages
-    )
-
-
-def _pick_citations(indexes: tuple[int, ...], refs: tuple[SourceRef, ...]) -> tuple[SourceRef, ...]:
-    """Cite the messages the model referenced; mark the last one primary."""
-    if not refs:
-        return ()
-    picked: list[SourceRef] = []
-    for index in dict.fromkeys(indexes):
-        if 1 <= index <= len(refs):
-            picked.append(refs[index - 1])
-    if not picked:
-        return ()
-    primary = picked[-1].model_copy(update={"role": SourceRole.PRIMARY})
-    return (*picked[:-1], primary)
 
 
 @dataclass(slots=True)
@@ -230,9 +198,16 @@ class IngestPipeline:
             limit=limit_batches * 4,
         )
         processed = 0
-        for key in keys[:limit_batches]:
+        deferred: set[str] = set()
+        for key in keys:
+            if processed >= limit_batches:
+                break
+            if key.guild_id in deferred:
+                continue
             report = await self.process_key(key)
-            if report and report.summary is not None:
+            if report.skipped_reason == "budget":
+                deferred.add(key.guild_id)
+            elif report.summary is not None:
                 processed += 1
         return processed
 
@@ -433,8 +408,11 @@ class IngestPipeline:
         lease_owner: str | None = None,
     ) -> BatchReport:
         reports = []
-        for channel in dict.fromkeys(message.channel_id for message in messages):
-            subset = tuple(message for message in messages if message.channel_id == channel)
+        groups: dict[tuple[str, str | None], list[StoredMessage]] = {}
+        for message in messages:
+            groups.setdefault((message.channel_id, message.thread_parent_id), []).append(message)
+        for group in groups.values():
+            subset = tuple(group)
             reports.append(await self._process_channel(key, subset, lease_owner=lease_owner))
         summary = CommitSummary()
         for report in reports:
@@ -480,9 +458,12 @@ class IngestPipeline:
         is_server_scope = key.subject_key == SERVER_SUBJECT_KEY
         subject_key_author = None if is_server_scope else key.subject_key
 
-        snapshot = await self._governance_snapshot(key, messages, [])
-        if await self._consent_revoked(key, messages, [], snapshot):
-            return self._skip_batch(key, reason="consent_revoked", messages=messages)
+        dialogue = await self._eligible_dialogue(messages)
+        messages = dialogue.messages
+        if not messages:
+            return self._skip_batch(key, reason="consent_revoked")
+        evidence = messages + dialogue.context
+        snapshot = self._governance_snapshot(evidence)
         if not self._config.access.require_audience:
             await self._mine_message_aliases(guild_id, messages)
 
@@ -492,11 +473,12 @@ class IngestPipeline:
         if not self._config.privacy.store_raw_messages:
             return self._skip_batch(key, reason="privacy_no_raw", messages=messages)
 
-        texts = tuple((m.author_username or m.author_id, m.content) for m in messages)
-        joined_text = " ".join(content for _, content in texts)
-
-        if self._config.extraction.noise_gate and not batch_worth_extracting(
-            tuple(m.content for m in messages),
+        if (
+            self._config.extraction.noise_gate
+            and not dialogue.parents
+            and not batch_worth_extracting(
+                tuple(m.content for m in messages),
+            )
         ):
             return self._skip_batch(key, reason="noise", messages=messages)
 
@@ -504,7 +486,9 @@ class IngestPipeline:
         if step is BudgetStep.SKIP_EXTRACTION:
             return self._skip_batch(key, reason="budget", messages=messages)
 
-        roster = await self._build_roster(messages, author_id=subject_key_author)
+        roster = await self._build_roster(evidence, author_id=subject_key_author)
+        texts = dialogue.render(roster)
+        joined_text = " ".join(content for _, content in texts)
         batch_embedding = None
         if self._embedder is not None and normalize_text(joined_text):
             (batch_embedding,) = await self._embedder.embed((joined_text,))
@@ -540,6 +524,9 @@ class IngestPipeline:
         seen_norms: set[tuple[str | None, str]] = set()
         candidates = []
         for vetted in result.vetted:
+            if not dialogue.grounded(vetted.proposal, roster):
+                result.rejected.append((vetted.proposal.text, "participant_not_in_sources"))
+                continue
             authors = tuple(
                 dict.fromkeys(
                     messages[index - 1].author_id
@@ -566,7 +553,7 @@ class IngestPipeline:
                 continue
             seen_norms.add(key_tuple)
             candidates.append((bound, vetted.subject_id, vetted.speaker_id))
-        if await self._consent_revoked(key, messages, candidates, snapshot):
+        if await self._consent_revoked(key, snapshot):
             return self._skip_batch(
                 key,
                 reason="consent_revoked",
@@ -586,10 +573,6 @@ class IngestPipeline:
                     guild_id,
                     dropped,
                 )
-        mentioned_ids = self._subject_gate.exclude_bots(
-            mention_id for message in messages for mention_id in message.mention_ids
-        )
-        source_refs = _build_source_refs(messages)
         if candidates:
             if not self._config.access.require_audience:
                 await self._mine_fact_aliases(guild_id, candidates)
@@ -601,8 +584,7 @@ class IngestPipeline:
                 embeddings_by_text={},
                 batch_embedding=batch_embedding,
                 summary=summary,
-                mentioned_ids=mentioned_ids,
-                source_refs=source_refs,
+                dialogue=dialogue,
                 skip_reconcile=step is BudgetStep.SKIP_RECONCILE,
                 governance=snapshot,
                 lease_owner=lease_owner,
@@ -646,43 +628,44 @@ class IngestPipeline:
             skipped_reason=skip_reason,
         )
 
-    async def _governance_snapshot(
-        self,
-        key: BatchKey,
-        messages: tuple[StoredMessage, ...],
-        candidates: list[tuple[ProposedFact, str | None, str | None]],
-    ) -> dict[str, int]:
-        """Per-participant erasure generations captured BEFORE any mutation.
+    async def _eligible_dialogue(self, messages: tuple[StoredMessage, ...]) -> Dialogue:
+        """Withhold a revoked turn and its replies without dropping independent turns."""
+        guild_id = messages[0].guild_id
+        parents = await reply_parents(messages, self._store, self._queue)
+        participants = self._governance_snapshot((*messages, *parents.values()))
+        human_ids = self._subject_gate.exclude_bots(participants)
+        allowed = await self._subject_gate.allowed_ids(guild_id, human_ids)
+        denied = set(human_ids) - allowed
+        current = await self._store.governance_generations(guild_id, tuple(participants))
 
-        The snapshot is the fence: facts written from this batch carry it, so a
-        purge by any participant afterwards invalidates them on every read.
-        Generations come from the enqueue-time message stamps (not fresh reads)
-        so work already pending before a purge stays fenced after it.
-        """
-        users: set[str] = set()
-        if key.subject_key != SERVER_SUBJECT_KEY:
-            users.add(key.subject_key)
-        users.update(message.author_id for message in messages)
-        users.update(mention_id for message in messages for mention_id in message.mention_ids)
-        for _proposal, subject_id, speaker_id in candidates:
-            users.update(uid for uid in (subject_id, speaker_id) if uid)
-        return {
-            user_id: min(
-                (
-                    message.governance.get(user_id, 0)
-                    for message in messages
-                    if user_id == message.author_id or user_id in message.mention_ids
-                ),
-                default=0,
+        def eligible(turn: StoredMessage) -> bool:
+            return all(
+                uid not in denied and current.get(uid, 0) <= turn.governance.get(uid, 0)
+                for uid in (turn.author_id, *turn.mention_ids)
             )
-            for user_id in users
-        }
+
+        kept = tuple(
+            m
+            for m in messages
+            if eligible(m) and (m.message_id not in parents or eligible(parents[m.message_id]))
+        )
+        return Dialogue(
+            kept, {m.message_id: parents[m.message_id] for m in kept if m.message_id in parents}
+        )
+
+    @staticmethod
+    def _governance_snapshot(messages: tuple[StoredMessage, ...]) -> dict[str, int]:
+        """Use the oldest enqueue-time generation for each dialogue participant."""
+        snapshot: dict[str, int] = {}
+        for message in messages:
+            for uid in (message.author_id, *message.mention_ids):
+                generation = message.governance.get(uid, 0)
+                snapshot[uid] = min(snapshot.get(uid, generation), generation)
+        return snapshot
 
     async def _consent_revoked(
         self,
         key: BatchKey,
-        messages: tuple[StoredMessage, ...],
-        candidates: list[tuple[ProposedFact, str | None, str | None]],
         snapshot: dict[str, int],
     ) -> bool:
         """Post-LLM recheck: consent or purge landed since the snapshot.
@@ -692,18 +675,9 @@ class IngestPipeline:
         LLM output predating a purge is discarded, not stored.
         """
         guild_id = key.guild_id
-        if (
-            key.subject_key != SERVER_SUBJECT_KEY
-            and await self._subject_gate.allows(guild_id, key.subject_key) is False
-        ):
+        participants = self._subject_gate.exclude_bots(snapshot)
+        if len(await self._subject_gate.allowed_ids(guild_id, participants)) != len(participants):
             return True
-        for message in messages:
-            if await self._subject_gate.allows(guild_id, message.author_id) is False:
-                return True
-        for _proposal, subject_id, speaker_id in candidates:
-            for user_id in (subject_id, speaker_id):
-                if user_id is not None and not await self._subject_gate.allows(guild_id, user_id):
-                    return True
         current = await self._store.governance_generations(guild_id, tuple(snapshot))
         return any(current.get(user_id, 0) > generation for user_id, generation in snapshot.items())
 
@@ -734,12 +708,12 @@ class IngestPipeline:
         embeddings_by_text: dict[str, tuple[float, ...]],
         batch_embedding: tuple[float, ...] | None,
         summary: CommitSummary,
-        mentioned_ids: tuple[str, ...] = (),
-        source_refs: tuple[SourceRef, ...] = (),
+        dialogue: Dialogue,
         skip_reconcile: bool = False,
         governance: dict[str, int] | None = None,
         lease_owner: str | None = None,
     ) -> None:
+        source_refs = dialogue.sources
         batch_subject = None if key.subject_key == SERVER_SUBJECT_KEY else key.subject_key
         stamped = governance if governance is not None else {}
         if candidates and self._embedder is not None:
@@ -809,6 +783,16 @@ class IngestPipeline:
                     await source_is_current(self._store, guild_id, ref.message_id, ref.revision)
                     for ref in source_refs
                 ]
+            ) or not all(
+                [
+                    await source_is_current(
+                        self._store,
+                        guild_id,
+                        parent.source_message_id or parent.message_id,
+                        parent.source_revision,
+                    )
+                    for parent in dialogue.context
+                ]
             ):
                 raise RuntimeError("source changed during extraction; retry current messages")
             targets = [record for record, *_ in plan.reinforces]
@@ -833,7 +817,7 @@ class IngestPipeline:
                 await self._committer.commit_reinforce(
                     record,
                     proposal,
-                    source_refs=_pick_citations(proposal.source_message_indexes, source_refs),
+                    source_refs=dialogue.citations(proposal),
                 )
                 summary.reinforces += 1
 
@@ -844,8 +828,8 @@ class IngestPipeline:
                     speaker_id=speaker_id,
                     guild_id=guild_id,
                     roster=roster,
-                    mentioned_ids=mentioned_ids,
-                    source_refs=_pick_citations(proposal.source_message_indexes, source_refs),
+                    mentioned_ids=dialogue.mentions(proposal),
+                    source_refs=dialogue.citations(proposal),
                     skip_embedding=True,
                     embedding=embeddings_by_text.get(normalize_text(proposal.text)),
                     governance=stamped,
@@ -868,9 +852,7 @@ class IngestPipeline:
                             await self._committer.commit_reinforce(
                                 target,
                                 collision.candidate,
-                                source_refs=_pick_citations(
-                                    collision.candidate.source_message_indexes, source_refs
-                                ),
+                                source_refs=dialogue.citations(collision.candidate),
                             )
                             summary.reinforces += 1
                             resolved = True
@@ -892,7 +874,7 @@ class IngestPipeline:
                                 "text": decision.text or collision.candidate.text,
                             }
                         )
-                        citations = _pick_citations(proposal.source_message_indexes, source_refs)
+                        citations = dialogue.citations(proposal)
                         if proposal.text != collision.candidate.text:
                             citations = tuple(dict.fromkeys((*target.citations, *citations)))
                         fresh, _old = await self._committer.commit_supersede(
@@ -903,7 +885,7 @@ class IngestPipeline:
                             reason=decision.reason,
                             guild_id=guild_id,
                             roster=roster,
-                            mentioned_ids=mentioned_ids,
+                            mentioned_ids=dialogue.mentions(proposal),
                             source_refs=citations,
                             governance=stamped,
                         )
@@ -941,11 +923,8 @@ class IngestPipeline:
                     speaker_id=collision.speaker_id,
                     guild_id=guild_id,
                     roster=roster,
-                    mentioned_ids=mentioned_ids,
-                    source_refs=_pick_citations(
-                        collision.candidate.source_message_indexes,
-                        source_refs,
-                    ),
+                    mentioned_ids=dialogue.mentions(collision.candidate),
+                    source_refs=dialogue.citations(collision.candidate),
                     skip_embedding=True,
                     embedding=embeddings_by_text.get(normalize_text(collision.candidate.text)),
                     governance=stamped,
@@ -1081,13 +1060,13 @@ class IngestPipeline:
             )
             best = max(official, key=lambda r: (r.source.rank, r.weight)) if official else None
             name = best.alias_norm if best else display_name
-            roster.add(user_id, name)
+            roster.add(user_id, name or "participant")
 
         if author_id:
             first = messages[0]
-            await add(author_id, first.author_display_name or first.author_username or author_id)
+            await add(author_id, first.author_display_name or first.author_username)
         for message in messages:
             await add(message.author_id, message.author_display_name or message.author_username)
             for mention_id in self._subject_gate.exclude_bots(message.mention_ids):
-                await add(mention_id, mention_id)
+                await add(mention_id, "participant")
         return roster

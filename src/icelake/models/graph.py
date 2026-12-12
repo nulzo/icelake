@@ -108,6 +108,8 @@ class EntityUsers(FrozenModel):
     other: tuple[str, ...] = ()
     mentioned: tuple[str, ...] = ()
     total_evidence: int = 0
+    relations: tuple[RelationEdge, ...] = ()
+    evidence_fact_ids: tuple[str, ...] = ()
 
 
 class NeighborInfo(FrozenModel):
@@ -117,6 +119,7 @@ class NeighborInfo(FrozenModel):
     node_id: str
     strength: float = 0.0
     relation_path: tuple[str, ...] = ()
+    steps: tuple[RelationEdge, ...] = ()
     evidence_fact_ids: tuple[str, ...] = ()
 
 

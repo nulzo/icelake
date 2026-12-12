@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Iterable
 
 from icelake.models.graph import (
     NeighborInfo,
+    NodeType,
     Polarity,
     RelationEdge,
     StanceSummary,
@@ -15,6 +17,27 @@ from icelake.models.graph import (
 def node_key(node_type_value: str, node_id: str) -> str:
     """Adjacency map key: ``"type:id"``."""
     return f"{node_type_value}:{node_id}"
+
+
+def group_incident(
+    nodes: Iterable[tuple[NodeType, str]], edges: tuple[RelationEdge, ...]
+) -> dict[tuple[NodeType, str], list[RelationEdge]]:
+    """Index both ends of one frontier query, preserving original edge direction."""
+    grouped: dict[tuple[NodeType, str], list[RelationEdge]] = {node: [] for node in nodes}
+    for edge in edges:
+        for node in ((edge.src_type, edge.src_id), (edge.dst_type, edge.dst_id)):
+            if node in grouped:
+                grouped[node].append(edge)
+    for bucket in grouped.values():
+        bucket.sort(key=lambda edge: -edge.weight)
+    return grouped
+
+
+def opposite_endpoint(edge: RelationEdge, current_key: str) -> tuple[NodeType, str]:
+    """Follow an incident edge without reversing the statement it represents."""
+    if current_key == node_key(edge.dst_type.value, edge.dst_id):
+        return edge.src_type, edge.src_id
+    return edge.dst_type, edge.dst_id
 
 
 def hop_neighbors(
@@ -33,27 +56,31 @@ def hop_neighbors(
     """
     results: dict[tuple[str, str], NeighborInfo] = {}
     visited: set[str] = {seed_key}
-    queue: deque[tuple[int, str, tuple[str, ...], float]] = deque([(0, seed_key, (), 0.0)])
+    queue: deque[tuple[str, tuple[RelationEdge, ...], float]] = deque([(seed_key, (), 0.0)])
 
     while queue:
-        level, current_key, path, accumulated = queue.popleft()
-        if level >= depth:
+        current_key, path, accumulated = queue.popleft()
+        if len(path) >= depth:
             continue
         for edge in adjacency.get(current_key, [])[:fan_out_per_node]:
-            child_key = node_key(edge.dst_type.value, edge.dst_id)
-            identity = (edge.dst_type.value, edge.dst_id)
+            kind, uid = opposite_endpoint(edge, current_key)
+            child_key = node_key(kind.value, uid)
             if child_key in visited:
                 continue
+            steps = (*path, edge)
             child = NeighborInfo(
-                node_type=edge.dst_type,
-                node_id=edge.dst_id,
+                node_type=kind,
+                node_id=uid,
                 strength=round(accumulated + edge.weight, 6),
-                relation_path=(*path, edge.verb),
-                evidence_fact_ids=edge.evidence_fact_ids[:8],
+                steps=steps,
+                relation_path=tuple(step.verb for step in steps),
+                evidence_fact_ids=tuple(
+                    dict.fromkeys(fid for step in steps for fid in step.evidence_fact_ids)
+                ),
             )
-            results[identity] = child
+            results[(kind.value, uid)] = child
             visited.add(child_key)
-            queue.append((level + 1, child_key, child.relation_path, accumulated + edge.weight))
+            queue.append((child_key, steps, accumulated + edge.weight))
 
     return tuple(sorted(results.values(), key=lambda n: -n.strength))
 
@@ -85,7 +112,7 @@ def aggregate_stances(
     )
 
 
-def jaccard_similarity(set_a: frozenset[str], set_b: frozenset[str]) -> float:
+def jaccard_similarity[T](set_a: frozenset[T], set_b: frozenset[T]) -> float:
     """Set similarity for shared-trait discovery; merge-join friendly."""
     if not set_a or not set_b:
         return 0.0
@@ -96,7 +123,9 @@ def jaccard_similarity(set_a: frozenset[str], set_b: frozenset[str]) -> float:
 
 __all__ = [
     "aggregate_stances",
+    "group_incident",
     "hop_neighbors",
     "jaccard_similarity",
     "node_key",
+    "opposite_endpoint",
 ]

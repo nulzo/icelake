@@ -70,12 +70,7 @@ class ProposedFact(FrozenModel):
 class ExtractionOutput(FrozenModel):
     """Root schema of the extraction LLM response."""
 
-    operations: tuple[ProposedFact, ...] = ()
-
-    @field_validator("operations", mode="before")
-    @classmethod
-    def _coerce_operations(cls, value: object) -> object:
-        return [] if not isinstance(value, list) else value
+    operations: tuple[ProposedFact, ...]
 
 
 class ReconcileKind(StrEnum):

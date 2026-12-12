@@ -332,6 +332,11 @@ class MemoryStore(Protocol):
     async def resolve_entity_alias(self, guild_id: str, alias_norm: str) -> str | None:
         """Map a normalized surface name to a canonical entity slug."""
 
+    async def resolve_entity_aliases(
+        self, guild_id: str, aliases: tuple[str, ...]
+    ) -> dict[str, str]:
+        """Resolve a bounded group of normalized surface names within one guild."""
+
     async def entities_linked_to_users(self, guild_id: str) -> dict[str, str]:
         """Entity slug → Discord user id for every entity bridged to a member.
 

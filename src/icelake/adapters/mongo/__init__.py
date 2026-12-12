@@ -667,7 +667,6 @@ class MongoStore:
         type_value = getattr(node_type, "value", node_type)
         pipeline: list[dict[str, Any]] = [
             {"$match": {"guild_id": guild_id, "node_type": type_value, "node_id": node_id}},
-            {"$limit": limit},
             {
                 "$lookup": {
                     "from": "dm_facts",
@@ -678,25 +677,16 @@ class MongoStore:
             },
             {"$unwind": "$fact"},
         ]
+        if kinds is not None:
+            pipeline.insert(1, {"$match": {"kind": {"$in": [k.value for k in kinds]}}})
+        pipeline.append({"$match": {"fact.guild_id": guild_id}})
         if active_only:
-            pipeline.insert(
-                1,
-                {
-                    "$match": {
-                        "fact.valid_until": None,
-                        "fact.superseded_by_id": None,
-                    }
-                },
-            )
+            pipeline.append({"$match": {"fact.valid_until": None, "fact.superseded_by_id": None}})
+        pipeline.append({"$limit": limit})
         results: list[tuple[LinkRow, FactRecord]] = []
         cursor = await self.db["dm_links"].aggregate(pipeline)
         async for doc in cursor:
-            row = link_from_doc({**doc, "kind": doc["kind"], "node_type": doc["node_type"]})
-            if kinds is not None and row.kind not in kinds:
-                continue
-            results.append((row, fact_from_doc(doc["fact"])))
-            if len(results) >= limit:
-                break
+            results.append((link_from_doc(doc), fact_from_doc(doc["fact"])))
         generations = await generation_map(
             self, guild_id, tuple(record for _row, record in results)
         )
@@ -734,7 +724,6 @@ class MongoStore:
                     ],
                 }
             },
-            {"$limit": limit_per_node * len(unique)},
             {
                 "$lookup": {
                     "from": "dm_facts",
@@ -745,11 +734,10 @@ class MongoStore:
             },
             {"$unwind": "$fact"},
         ]
+        pipeline.append({"$match": {"fact.guild_id": guild_id}})
         if active_only:
-            pipeline.insert(
-                1,
-                {"$match": {"fact.valid_until": None, "fact.superseded_by_id": None}},
-            )
+            pipeline.append({"$match": {"fact.valid_until": None, "fact.superseded_by_id": None}})
+        pipeline.append({"$limit": limit_per_node * len(unique)})
         results: list[tuple[LinkRow, FactRecord]] = []
         per_node: dict[tuple[str, str], int] = {}
         cursor = await self.db["dm_links"].aggregate(pipeline)
@@ -1003,6 +991,17 @@ class MongoStore:
             {"guild_id": guild_id, "alias_norm": alias_norm},
         )
         return doc["slug"] if doc else None
+
+    async def resolve_entity_aliases(
+        self, guild_id: str, aliases: tuple[str, ...]
+    ) -> dict[str, str]:
+        if not aliases:
+            return {}
+        cursor = self.db["dm_entity_aliases"].find(
+            {"guild_id": guild_id, "alias_norm": {"$in": list(aliases)}},
+            {"alias_norm": True, "slug": True, "_id": False},
+        )
+        return {doc["alias_norm"]: doc["slug"] async for doc in cursor}
 
     async def entities_linked_to_users(self, guild_id: str) -> dict[str, str]:
         cursor = self.db["dm_entities"].find(

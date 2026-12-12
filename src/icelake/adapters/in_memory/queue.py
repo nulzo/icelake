@@ -220,6 +220,15 @@ class InMemoryIngestQueue:
             if m.guild_id == guild_id and m.status is MessageStatus.DEAD
         )
 
+    async def messages_by_ids(
+        self, guild_id: str, message_ids: tuple[str, ...]
+    ) -> tuple[StoredMessage, ...]:
+        return tuple(
+            message
+            for key in dict.fromkeys(message_ids)
+            if (message := self._messages.get(key)) and message.guild_id == guild_id
+        )
+
     async def recent_messages(self, guild_id: str, limit: int) -> tuple[StoredMessage, ...]:
         selected = [m for m in self._messages.values() if m.guild_id == guild_id]
         selected.sort(key=lambda m: m.created_at)

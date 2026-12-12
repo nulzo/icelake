@@ -24,7 +24,7 @@ QUESTION_START = re.compile(
     r"(?:i|you|he|she|it|we|they|there|this|that)\b",
     re.IGNORECASE,
 )
-RANT_DENIAL = re.compile(r"\b(no no no|i don'?t|stop it)\b", re.IGNORECASE)
+RANT_DENIAL = re.compile(r"\b(no no no|stop it)\b", re.IGNORECASE)
 SHARE_VERB = re.compile(r"\b(shared|posted|sent|uploaded|linked|dropped)\b", re.IGNORECASE)
 MEDIA_TARGET = re.compile(
     r"\b(link|video|gif|image|photo|meme|file|youtube|tiktok|tenor)s?\b",

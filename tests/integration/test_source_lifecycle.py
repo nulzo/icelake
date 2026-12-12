@@ -8,6 +8,7 @@ from icelake import Citations, DiscordMemory, MemoryConfig
 from icelake.api.facts_api import SchemaError
 from icelake.api.sources import SourceRevision, invalidate_source, source_is_current
 from icelake.models.facts import SourceRef
+from icelake.models.graph import NodeType
 from icelake.permissions import Audience
 from icelake.ports.citations import CitationVerification
 
@@ -59,6 +60,23 @@ async def test_correction_is_atomic_idempotent_and_keeps_separate_evidence(memor
     assert new.citations == kwargs["source_refs"]
     with pytest.raises(SchemaError, match="different inputs"):
         await memory.facts.update(old.id, **{**kwargs, "text": "prefers juice now"})
+
+
+async def test_active_link_filter_precedes_page_limit(memory, store):
+    subject = "100000000000000101"
+    await memory.facts.remember(
+        guild_id="g", subject_id=subject, text="likes coffee", source_refs=(source(),)
+    )
+    await memory.delete_source("g", "m1")
+    current = await memory.facts.remember(
+        guild_id="g", subject_id=subject, text="prefers green tea", source_refs=(source("m2"),)
+    )
+    node = (NodeType.USER, subject)
+    for rows in (
+        await store.links_for_node("g", *node, limit=1),
+        await store.links_for_nodes("g", (node,), limit_per_node=1),
+    ):
+        assert [record.id for _, record in rows] == [current.id]
 
 
 async def test_source_edit_and_delete_fence_old_observations(memory, store):

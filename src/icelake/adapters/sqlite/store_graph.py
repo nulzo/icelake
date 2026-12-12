@@ -549,6 +549,19 @@ class IdentityGraphMixin:
         )
         return row["slug"] if row else None
 
+    async def resolve_entity_aliases(
+        self, guild_id: str, aliases: tuple[str, ...]
+    ) -> dict[str, str]:
+        if not aliases:
+            return {}
+        marks = ",".join("?" for _ in aliases)
+        rows = await self._db.query(
+            "SELECT alias_norm, slug FROM dm_entity_aliases"
+            f" WHERE guild_id=? AND alias_norm IN ({marks})",
+            (guild_id, *aliases),
+        )
+        return {row["alias_norm"]: row["slug"] for row in rows}
+
     async def entities_linked_to_users(self, guild_id: str) -> dict[str, str]:
         rows = await self._db.query(
             "SELECT slug, linked_user_id FROM dm_entities"

@@ -1,10 +1,19 @@
 # Icelake v1 memory plan
 
-**12 December 2026 · Proposed implementation · Branch `feat/nulzo/v1`**
+**12 December 2026 · Implementation in progress · Branch `feat/nulzo/v1`**
 
 Icelake starts at `58f6370` (0.7.11). Omni starts at `19f5586`. The matching `MEMORY-V1.md` in Omni defines conversation behavior, service integration and acceptance transcripts. This plan targets a first-party chat service. The service controls its own room visibility, history and personalization rules. “Guild” means one server in that service. No dependency on Discord policy or a Discord permission API is assumed.
 
 Use the [140 behavioral scenarios](evals/SCENARIOS.md) to implement and test the plan. The [combined replay](evals/SCENARIOS.md#one-server-over-a-year) follows the same people across projects, and the [starter fixtures](evals/memory-v1-retrieval.jsonl) cover a smaller retrieval-only subset.
+
+## What the first implementation covers
+
+* A retained reply can use its immediate human parent from the same server, room and thread. The parent supplies up to 800 characters of context. The numbered reply owns the extraction receipt. Both source revisions support the claim, so deleting or changing either can invalidate it. Older queued messages have no reconstructed parents. SQLite opens with an additive migration to schema 6.
+* Person and relation tokens must be grounded in the cited turns. Direct API writes also register the people at both ends of a relation for withdrawal and consent. Context from a revoked participant is excluded before extraction. An independent statement in the same batch can still be learned.
+* Member recall narrows unrelated entity hits before model reranking. Entity matching batches the normalized phrases and the link reads. Graph traversal follows either endpoint, keeps the original direction and exposes evidence for every step. Similarity compares stance on each topic and preserves the verb for neutral activity.
+* Custom storage adapters need `IngestQueue.messages_by_ids` and `MemoryStore.resolve_entity_aliases`. The in-memory, SQLite and MongoDB adapters implement both. See [dialogue and graph regressions](tests/integration/test_dialogue_memory.py) and the matching Omni branch for a thread-to-portrait replay.
+
+The remaining sections describe the target. Longer episode reconstruction, automatic project timelines, calibrated relevance and production load targets still require separate validation.
 
 ## The experience to build
 

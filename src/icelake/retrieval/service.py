@@ -142,6 +142,18 @@ class RecallService:
         # One fetch for the fused pool: feeds the strength component and is
         # reused by _materialize instead of a second get_facts round-trip.
         pool_records = await self._store.get_facts(query.guild_id, tuple(c.fact_id for c in fused))
+        if subject_ids:
+            # Only explicit links (including linked person aliases) or requested
+            # graph traversal may expand a member query beyond the named owners.
+            linked = {
+                fid
+                for out in outputs
+                if out.channel in {ChannelName.LINKS, ChannelName.GRAPH_HOP}
+                for fid in out.ranked_ids
+            }
+            pool_records = tuple(
+                r for r in pool_records if r.subject_id in subject_ids or r.id in linked
+            )
         if query.audience is not None:
             visibility = await self._audience_gate.check(
                 query.guild_id, query.audience, pool_records

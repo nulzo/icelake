@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Coroutine
+from itertools import batched
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,7 @@ from icelake.models.identity import AliasRecord, AliasSource, Resolution
 from icelake.models.recovery import ProjectionJob
 from icelake.permissions import Audience, AudienceGate
 from icelake.ports.backup import BackupProvider
+from icelake.ports.clock import Clock, SystemClock
 from icelake.ports.queue import IngestQueue
 from icelake.ports.store import MemoryStore, NodeRef
 from icelake.ports.vectors import VectorIndex
@@ -149,7 +151,9 @@ class GraphApi:
         subject_gate: SubjectGate | None = None,
         audience_gate: AudienceGate | None = None,
         audience: Audience | None = None,
+        clock: Clock | None = None,
     ) -> None:
+        self._clock = clock or SystemClock()
         self._audience_gate = audience_gate or AudienceGate()
         self._audience = audience
         self._store = store
@@ -169,14 +173,21 @@ class GraphApi:
             subject_gate=self._subject_gate,
             audience_gate=self._audience_gate,
             audience=audience,
+            clock=self._clock,
         )
 
     async def _collapse(
-        self, guild_id: str, edges: tuple[RelationEdge, ...]
+        self,
+        guild_id: str,
+        edges: tuple[RelationEdge, ...],
+        *,
+        linked: dict[str, str] | None = None,
     ) -> tuple[RelationEdge, ...]:
         """Rewrite entity endpoints that are bridged members into user nodes."""
         await self._gate()
-        edges = collapse_edges(edges, await self._store.entities_linked_to_users(guild_id))
+        if linked is None:
+            linked = await self._store.entities_linked_to_users(guild_id)
+        edges = collapse_edges(edges, linked)
         evidence_ids = tuple(dict.fromkeys(fid for edge in edges for fid in edge.evidence_fact_ids))
         records = await self._store.get_facts(guild_id, evidence_ids) if evidence_ids else ()
         if self._audience is not None:
@@ -189,10 +200,13 @@ class GraphApi:
             if kind is NodeType.USER
         )
         allowed = await self._subject_gate.allowed_ids(guild_id, participants)
+        now = self._clock.now()
         eligible = {
             record.id
             for record in records
-            if record.is_active and allowed.issuperset(fact_participants(record))
+            if record.is_active
+            and record.is_valid_at(now)
+            and allowed.issuperset(fact_participants(record))
         }
         return tuple(
             edge
@@ -223,7 +237,7 @@ class GraphApi:
             raw = await self._store.incident_edges(guild_id, refs[0], limit=limit)
         else:
             raw = await self._store.incident_edges_many(guild_id, refs, limit_per_node=limit)
-        return await self._collapse(guild_id, raw)
+        return await self._collapse(guild_id, raw, linked=linked)
 
     async def between(
         self,
@@ -402,8 +416,14 @@ class GraphApi:
                 )
             )
 
+        now = self._clock.now()
         records = await self._subject_gate.filter_records(
-            guild_id, tuple(record for _row, record in linked_rows if record.is_active)
+            guild_id,
+            tuple(
+                record
+                for _row, record in linked_rows
+                if record.is_active and record.is_valid_at(now)
+            ),
         )
         if self._audience is not None:
             records = await self._audience_gate.filter(guild_id, self._audience, records)
@@ -423,6 +443,13 @@ class GraphApi:
             other=bucket(Polarity.NEUTRAL),
             mentioned=mentioned,
             total_evidence=sum(edge.occurrences for edge in edges),
+            relations=edges,
+            evidence_fact_ids=tuple(
+                dict.fromkeys(
+                    [fid for edge in edges for fid in edge.evidence_fact_ids]
+                    + [r.id for r in records]
+                )
+            ),
         )
 
     async def similar_users(
@@ -432,15 +459,23 @@ class GraphApi:
         *,
         limit: int = 10,
     ) -> tuple[SimilarUser, ...]:
-        """Members sharing entity traits with this user, Jaccard-ranked (capped).
-
-        Three round-trips total regardless of graph size: seed adjacency,
-        reverse lookup of who touches those entities, candidate adjacency.
-        """
+        """Rank shared stances. Opposed tastes and unrelated neutral actions differ."""
         from icelake.graph.traversal import jaccard_similarity
 
+        def trait(edge: RelationEdge) -> tuple[str, Polarity, str]:
+            return (
+                edge.dst_id,
+                edge.polarity,
+                edge.verb if edge.polarity is Polarity.NEUTRAL else "",
+            )
+
         seed_edges = await self._incident(guild_id, user_id, limit=200)
-        seed_entities = {edge.dst_id for edge in seed_edges if edge.dst_type is NodeType.ENTITY}
+        seed_traits = frozenset(
+            trait(edge) for edge in seed_edges if edge.dst_type is NodeType.ENTITY
+        )
+        seed_entities = dict.fromkeys(
+            edge.dst_id for edge in seed_edges if edge.dst_type is NodeType.ENTITY
+        )
         if not seed_entities:
             return ()
 
@@ -449,11 +484,13 @@ class GraphApi:
             tuple((NodeType.ENTITY, slug) for slug in list(seed_entities)[:50]),
         )
         inbound = await self._collapse(guild_id, inbound)
-        candidates = {
+        candidates = dict.fromkeys(
             edge.src_id
             for edge in inbound
-            if edge.src_type is NodeType.USER and edge.src_id != user_id
-        }
+            if edge.src_type is NodeType.USER
+            and edge.src_id != user_id
+            and trait(edge) in seed_traits
+        )
         if not candidates:
             return ()
 
@@ -463,17 +500,21 @@ class GraphApi:
             limit_per_node=200,
         )
         candidate_edges = await self._collapse(guild_id, candidate_edges)
-        entities_by_user: dict[str, set[str]] = {}
+        entities_by_user: dict[str, set[tuple[str, Polarity, str]]] = {}
         for edge in candidate_edges:
-            if edge.src_type is NodeType.USER and edge.dst_type is NodeType.ENTITY:
-                entities_by_user.setdefault(edge.src_id, set()).add(edge.dst_id)
+            if (
+                edge.src_id in candidates
+                and edge.src_type is NodeType.USER
+                and edge.dst_type is NodeType.ENTITY
+            ):
+                entities_by_user.setdefault(edge.src_id, set()).add(trait(edge))
 
         scored = [
             SimilarUser(user_id=candidate, score=round(score, 4))
             for candidate, entity_set in entities_by_user.items()
-            if (score := jaccard_similarity(frozenset(seed_entities), frozenset(entity_set))) > 0
+            if (score := jaccard_similarity(seed_traits, frozenset(entity_set))) > 0
         ]
-        scored.sort(key=lambda hit: -hit.score)
+        scored.sort(key=lambda hit: (-hit.score, hit.user_id))
         return tuple(scored[:limit])
 
     async def neighbors(
@@ -484,29 +525,46 @@ class GraphApi:
         depth: int = 2,
         limit_per_hop: int = 24,
     ) -> tuple[NeighborInfo, ...]:
-        from icelake.graph.traversal import hop_neighbors, node_key
+        """Expand one audience-checked frontier at a time, batching storage reads."""
+        from icelake.graph.traversal import (
+            group_incident,
+            hop_neighbors,
+            node_key,
+            opposite_endpoint,
+        )
 
+        await self._gate()
+        linked = await self._store.entities_linked_to_users(guild_id)
         seed: NodeRef = (NodeType.USER, user_id)
         adjacency: dict[str, list[RelationEdge]] = {}
         frontier = [seed]
         visited = {seed}
         for _ in range(max(1, depth)):
+            if not frontier:
+                break
             next_frontier: list[NodeRef] = []
-            for node in frontier:
-                if node[0] is NodeType.USER:
-                    edges = list(await self._incident(guild_id, node[1], limit=limit_per_hop))
-                else:
-                    raw = await self._store.incident_edges(guild_id, node, limit=limit_per_hop)
-                    edges = list(await self._collapse(guild_id, raw))
-                key = node_key(node[0].value, node[1])
-                adjacency[key] = sorted(edges, key=lambda e: -e.weight)
-                for edge in edges[:limit_per_hop]:
-                    child = (edge.dst_type, edge.dst_id)
-                    if child not in visited:
-                        visited.add(child)
-                        next_frontier.append(child)
+            for batch in batched(frontier, 64):
+                refs = (
+                    *batch,
+                    *(
+                        (NodeType.ENTITY, slug)
+                        for slug, uid in linked.items()
+                        if (NodeType.USER, uid) in batch
+                    ),
+                )
+                raw = await self._store.incident_edges_many(
+                    guild_id, refs, limit_per_node=limit_per_hop
+                )
+                visible = await self._collapse(guild_id, raw, linked=linked)
+                for node, edges in group_incident(batch, visible).items():
+                    key = node_key(node[0].value, node[1])
+                    adjacency[key] = edges[:limit_per_hop]
+                    for edge in adjacency[key]:
+                        child = opposite_endpoint(edge, key)
+                        if child not in visited:
+                            visited.add(child)
+                            next_frontier.append(child)
             frontier = next_frontier
-        del seed
         return hop_neighbors(
             node_key(NodeType.USER.value, user_id),
             adjacency,

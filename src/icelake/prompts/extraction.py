@@ -13,6 +13,15 @@ EXTRACTION_INSTRUCTIONS = """\
 TASK: From NEW MESSAGES, extract durable facts worth remembering weeks from now.
 
 RULES:
+- Each numbered message is spoken by the token before its text. An appended
+  [reply context only, ...] is another turn. Use it to resolve short answers
+  and pronouns, never to learn a new claim from the parent alone. "Me too"
+  adopts only the unambiguous proposition. Keep the new speaker as subject.
+- Preserve who does an activity, enjoys doing it, dislikes it, merely discusses
+  it, or used to do it. Write separate claims for independent preferences.
+  For shared activities, use a consistent specific concept (e.g. "making
+  juice from scratch") and the correct verb for each person. Distinguish
+  drinking juice from making it. Never infer friendship from a shared topic.
 - Bind people with roster tokens ONLY in subject_token, speaker_token, and
   relation from_token/to_token (p0, p1, ... from PARTICIPANTS).
 - Use subject_token="server" for community-wide facts: culture, norms, and shared

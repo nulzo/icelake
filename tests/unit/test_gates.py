@@ -48,6 +48,16 @@ class TestTextHygiene:
     def test_rant_denial_rejected(self) -> None:
         assert not text_hygiene_gate("no no no that's wrong and i don't agree").allowed
 
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "Mira said “I love making linocuts. I don't like woodcutting.”",
+            "Mira enjoys making linocuts and dislikes woodcutting.",
+        ],
+    )
+    def test_negated_preference_survives(self, text: str) -> None:
+        assert text_hygiene_gate(text).allowed
+
 
 class TestEphemeralShare:
     def test_bare_link_rejected(self) -> None:

@@ -120,10 +120,20 @@ class FactsApi:
         await self._startup_gate()
         if any(ref.guild_id != guild_id for ref in source_refs):
             raise SchemaError("source reference belongs to another guild")
+        # Only the manual API accepts raw IDs. The extractor uses minted roster tokens.
+        related = tuple(
+            dict.fromkeys(
+                uid
+                for relation in relations
+                for uid in (relation.from_token, relation.to_token)
+                if uid and uid != "server" and uid != subject_id
+            )
+        )
         participants = tuple(
             dict.fromkeys(
                 uid
                 for uid in (
+                    *related,
                     subject_id,
                     speaker_id,
                     actor_id,
@@ -193,6 +203,7 @@ class FactsApi:
                     speaker_id=speaker_id,
                     entities=entities,
                     relations=relations,
+                    related_user_ids=related,
                     subject_username=subject_username,
                     attribution=attribution,
                     source_refs=source_refs,
@@ -234,6 +245,7 @@ class FactsApi:
         attribution: AttributionType = AttributionType.MANUAL,
         source_refs: tuple[SourceRef, ...] = (),
         governance: dict[str, int],
+        related_user_ids: tuple[str, ...] = (),
         supersedes_id: str | None = None,
     ) -> FactRecord:
         current = await self._store.governance_generations(guild_id, tuple(governance))
@@ -242,6 +254,8 @@ class FactsApi:
         normalized = normalize_text(text)
         duplicate = await self._store.find_duplicate(guild_id, subject_id, normalized)
         now = self._clock.now()
+        if duplicate and set(duplicate.related_user_ids) != set(related_user_ids):
+            duplicate = None
         if duplicate is not None and {ref.channel_id for ref in duplicate.citations} != {
             ref.channel_id for ref in source_refs
         }:
@@ -293,6 +307,7 @@ class FactsApi:
             observed_at=now,
             valid_from=now,
             governance=stamped,
+            related_user_ids=related_user_ids,
             citations=source_refs,
             supersedes_id=supersedes_id,
         )
@@ -311,7 +326,9 @@ class FactsApi:
             await self._store.enqueue_projection(
                 ProjectionJob(guild_id=guild_id, fact_id=record.id, version=record.version)
             )
-            roster = DirectRoster(*(uid for uid in (subject_id, actor_id, speaker_id) if uid))
+            roster = DirectRoster(
+                *(uid for uid in (subject_id, actor_id, speaker_id, *related_user_ids) if uid)
+            )
             await write_fact_graph(
                 store=self._store,
                 clock_now=now,
@@ -319,7 +336,11 @@ class FactsApi:
                 record=record,
                 entities=entities,
                 relations=relations,
-                mentioned_ids=tuple(uid for uid in (actor_id,) if uid and uid != subject_id),
+                mentioned_ids=tuple(
+                    dict.fromkeys(
+                        uid for uid in (actor_id, *related_user_ids) if uid and uid != subject_id
+                    )
+                ),
                 roster=roster,
             )
         return record

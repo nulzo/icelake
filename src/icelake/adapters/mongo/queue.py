@@ -25,6 +25,8 @@ def message_to_doc(message: StoredMessage) -> dict[str, Any]:
         else None,
         "guild_id": message.guild_id,
         "channel_id": message.channel_id,
+        "reply_to_message_id": message.reply_to_message_id,
+        "thread_parent_id": message.thread_parent_id,
         "author_id": message.author_id,
         "subject_key": message.subject_key,
         "content": message.content,
@@ -50,6 +52,8 @@ def doc_to_message(doc: dict[str, Any]) -> StoredMessage:
         else None,
         guild_id=doc["guild_id"],
         channel_id=doc.get("channel_id", ""),
+        reply_to_message_id=doc.get("reply_to_message_id"),
+        thread_parent_id=doc.get("thread_parent_id"),
         author_id=doc["author_id"],
         subject_key=doc["subject_key"],
         content=doc.get("content", ""),
@@ -337,6 +341,12 @@ class MongoIngestQueue:
             {"guild_id": guild_id, "status": DEAD},
         )
         return int(count)
+
+    async def messages_by_ids(
+        self, guild_id: str, message_ids: tuple[str, ...]
+    ) -> tuple[StoredMessage, ...]:
+        cursor = self.col.find({"guild_id": guild_id, "_id": {"$in": list(message_ids)}})
+        return tuple([doc_to_message(row) async for row in cursor])
 
     async def recent_messages(self, guild_id: str, limit: int) -> tuple[StoredMessage, ...]:
         cursor = self.col.find({"guild_id": guild_id}).sort("created_at", -1).limit(limit)

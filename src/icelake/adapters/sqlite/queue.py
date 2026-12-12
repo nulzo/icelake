@@ -23,6 +23,8 @@ def _message_from_row(row: sqlite3.Row) -> StoredMessage:
         else None,
         guild_id=row["guild_id"],
         channel_id=row["channel_id"] or "",
+        reply_to_message_id=row["reply_to_message_id"] or None,
+        thread_parent_id=row["thread_parent_id"] or None,
         author_id=row["author_id"],
         subject_key=row["subject_key"],
         content=row["content"] or "",
@@ -60,8 +62,8 @@ class SqliteIngestQueue:
                        (message_id, guild_id, channel_id, author_id, subject_key, content,
                         created_at, author_username, author_display_name, author_is_bot,
                         mention_ids, status, governance, source_message_id, source_revision,
-                        source_created_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)""",
+                        source_created_at, reply_to_message_id, thread_parent_id)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)""",
                     (
                         message.message_id,
                         message.guild_id,
@@ -78,6 +80,8 @@ class SqliteIngestQueue:
                         message.source_message_id,
                         message.source_revision,
                         iso(message.source_created_at) if message.source_created_at else "",
+                        message.reply_to_message_id or "",
+                        message.thread_parent_id or "",
                     ),
                 )
                 return True
@@ -286,6 +290,18 @@ class SqliteIngestQueue:
             (guild_id,),
         )
         return int(row["n"]) if row is not None else 0
+
+    async def messages_by_ids(
+        self, guild_id: str, message_ids: tuple[str, ...]
+    ) -> tuple[StoredMessage, ...]:
+        if not message_ids:
+            return ()
+        slots = ",".join("?" for _ in message_ids)
+        rows = await self._db.query(
+            f"SELECT * FROM dm_messages WHERE guild_id = ? AND message_id IN ({slots})",
+            (guild_id, *message_ids),
+        )
+        return tuple(_message_from_row(row) for row in rows)
 
     async def recent_messages(self, guild_id: str, limit: int) -> tuple[StoredMessage, ...]:
         rows = await self._db.query(

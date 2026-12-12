@@ -149,7 +149,7 @@ class TestPromptContext:
                 "text": "bob was called a hacker by alice during the match",
                 "category": "relationships",
                 "confidence": 0.85,
-                "source_message_indexes": [1],
+                "source_message_indexes": [2],
                 "relations": [{"verb": "called_out", "from_token": "p0", "to_token": "p1"}],
             },
         ]
@@ -177,8 +177,8 @@ class TestPromptContext:
             text="what do people think about hackers?",
         )
         assert ctx.injection_block.startswith("[MEMORY CONTEXT]")
-        # asker section present (bob's own profile or empty-but-server fallback)
-        assert "CURRENT ASKER" in ctx.injection_block.upper() or ctx.facts
+        assert any(item.fact.subject_id == BOB for item in ctx.facts)
+        assert "keyboard" not in ctx.injection_block
         if ctx.citations:
             citation = ctx.citations[0]
             assert citation.url.startswith("https://discord.com/channels/")

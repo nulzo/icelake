@@ -39,6 +39,8 @@ class StoredMessage(FrozenModel):
     author_display_name: str = ""
     author_is_bot: bool = False
     mention_ids: tuple[str, ...] = ()
+    reply_to_message_id: str | None = None
+    thread_parent_id: str | None = None
     status: MessageStatus = MessageStatus.PENDING
     governance: dict[str, int] = Field(default_factory=dict)
 
@@ -139,6 +141,11 @@ class IngestQueue(Protocol):
         ...
 
     async def dead_letter_count(self, guild_id: str) -> int: ...
+
+    async def messages_by_ids(
+        self, guild_id: str, message_ids: tuple[str, ...]
+    ) -> tuple[StoredMessage, ...]:
+        """Load retained observations by queue ID, including processed reply parents."""
 
     async def recent_messages(self, guild_id: str, limit: int) -> tuple[StoredMessage, ...]:
         """Most recent messages regardless of status (community-window source)."""

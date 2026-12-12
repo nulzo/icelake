@@ -124,8 +124,18 @@ class TestExtractVetting:
                 existing_memories_block="",
             )
 
-    async def test_non_list_operations_is_empty_not_failure(self, roster: Roster) -> None:
-        extractor, _ = _extractor({"extraction": '{"operations": "not-a-list"}'})
+    @pytest.mark.parametrize("payload", ["{}", '{"operations": null}', '{"operations": "bad"}'])
+    async def test_invalid_operations_trigger_repair(self, roster: Roster, payload: str) -> None:
+        extractor, _ = _extractor({"extraction": payload})
+        with pytest.raises(StructuredOutputError):
+            await extractor.extract(
+                roster=roster,
+                messages=(("alice", "some substantive message content here"),),
+                existing_memories_block="",
+            )
+
+    async def test_explicit_empty_operations_is_valid(self, roster: Roster) -> None:
+        extractor, _ = _extractor({"extraction": '{"operations": []}'})
         result = await extractor.extract(
             roster=roster,
             messages=(("alice", "some substantive message content here"),),

@@ -147,7 +147,13 @@ async def write_fact_graph(
 
     for relation in relations:
         await _write_relation(
-            store=store, guild_id=guild_id, relation=relation, fact=record, roster=roster, now=now
+            store=store,
+            guild_id=guild_id,
+            relation=relation,
+            fact=record,
+            roster=roster,
+            now=now,
+            entities=entities,
         )
     return tuple(dict.fromkeys(slugs))
 
@@ -157,6 +163,7 @@ async def _write_relation(
     store: MemoryStore,
     guild_id: str,
     relation: ProposedRelation,
+    entities: tuple[ProposedEntity, ...],
     fact: FactRecord,
     roster: TokenRoster | None,
     now: datetime,
@@ -176,7 +183,14 @@ async def _write_relation(
             # A name that uniquely identifies a guild member is that member,
             # not a new entity twin. This is the identity-collapse rule that
             # keeps person-to-person edges on user nodes.
-            member_id = await _resolve_member_alias(store, guild_id, name)
+            declared = next(
+                (e for e in entities if normalize_alias(e.name) == normalize_alias(name)), None
+            )
+            member_id = (
+                await _resolve_member_alias(store, guild_id, name)
+                if declared is None or declared.kind is EntityKind.PERSON
+                else None
+            )
             if member_id is not None:
                 endpoints.append((NodeType.USER, member_id))
                 continue

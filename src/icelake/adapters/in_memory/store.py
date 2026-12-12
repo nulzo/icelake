@@ -801,6 +801,16 @@ class InMemoryStore:
         return self._entity_aliases.get((guild_id, alias_norm.lower()))
 
     @_serialized
+    async def resolve_entity_aliases(
+        self, guild_id: str, aliases: tuple[str, ...]
+    ) -> dict[str, str]:
+        return {
+            alias: slug
+            for alias in aliases
+            if (slug := self._entity_aliases.get((guild_id, alias.lower()))) is not None
+        }
+
+    @_serialized
     async def entities_linked_to_users(self, guild_id: str) -> dict[str, str]:
         return {
             slug: record.linked_user_id

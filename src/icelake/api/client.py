@@ -350,6 +350,7 @@ class DiscordMemory:
             startup_gate=_group_gate,
             subject_gate=self._subject_gate,
             audience_gate=self._audience_gate,
+            clock=self._clock,
         )
         self.admin = AdminApi(
             self._store, startup_gate=_group_gate, queue=self._queue, vectors=self._vectors
@@ -479,10 +480,6 @@ class DiscordMemory:
         if event.author_is_bot or self._guard.is_bot(event.author_id):
             return _dropped_observe(event, ObserveStatus.IGNORED, IgnoreReason.BOT_AUTHOR)
 
-        # 2. Consent (policy decision).
-        if await self._subject_gate.allows(event.guild_id, event.author_id) is False:
-            return _dropped_observe(event, ObserveStatus.IGNORED, IgnoreReason.OPTED_OUT)
-
         revision = ""
         if event.edited_at is not None:
             from icelake.api.sources import SourceRevision, invalidate_source
@@ -495,8 +492,15 @@ class DiscordMemory:
                 SourceRevision(revision=revision, changed_at=event.edited_at),
             )
 
+        # Supersession must happen even when we cannot learn the replacement.
+        if not await self._subject_gate.allows(event.guild_id, event.author_id):
+            return _dropped_observe(event, ObserveStatus.IGNORED, IgnoreReason.OPTED_OUT)
+
         # 3. Content quality gates.
-        if not event.content.strip() or len(event.content.strip()) < observe_cfg.min_message_chars:
+        content = event.content.strip()
+        if not content or (
+            len(content) < observe_cfg.min_message_chars and not event.reply_to_message_id
+        ):
             return _dropped_observe(event, ObserveStatus.IGNORED, IgnoreReason.EMPTY_CONTENT)
         for pattern in observe_cfg.ignore_patterns:
             if re.search(pattern, event.content):
@@ -532,6 +536,8 @@ class DiscordMemory:
             author_display_name=event.author_display_name,
             author_is_bot=event.author_is_bot,
             mention_ids=event.mention_ids,
+            reply_to_message_id=event.reply_to_message_id,
+            thread_parent_id=event.thread_parent_id,
             governance=snapshot,
         )
         max_depth = self.config.observe.max_queue_depth_per_guild

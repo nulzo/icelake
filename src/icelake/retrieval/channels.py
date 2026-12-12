@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from icelake.models.graph import NodeType, RelationEdge
+from icelake.models.graph import NodeType
 from icelake.models.retrieval import ChannelName
 from icelake.ports.llm import Embedder
 from icelake.ports.store import MemoryStore, NodeRef
@@ -132,7 +132,7 @@ async def baseline_channel(
 
 
 #: Query words scanned for entity aliases, and the longest alias span tried.
-#: Bounds the exact-match lookups at ``_ENTITY_MAX_WORDS * _ENTITY_MAX_NGRAM``.
+#: At most ``_ENTITY_MAX_WORDS * _ENTITY_MAX_NGRAM`` keys in one lookup.
 _ENTITY_MAX_WORDS = 16
 _ENTITY_MAX_NGRAM = 4
 
@@ -157,43 +157,37 @@ async def entity_channel(
     if not words:
         return ChannelOutput(channel=ChannelName.ENTITY)
 
-    slugs: list[str] = []
-    seen_slugs: set[str] = set()
+    spans = [
+        [
+            (size, " ".join(words[i : i + size]))
+            for size in range(min(_ENTITY_MAX_NGRAM, len(words) - i), 0, -1)
+            if size > 1 or len(word) >= 3
+        ]
+        for i, word in enumerate(words)
+    ]
+    aliases = tuple(dict.fromkeys(alias for group in spans for _, alias in group))
+    matches = await store.resolve_entity_aliases(guild_id, aliases)
+    slugs: dict[str, None] = {}
     index = 0
     while index < len(words):
-        hit: tuple[int, str] | None = None
-        for size in range(min(_ENTITY_MAX_NGRAM, len(words) - index), 1, -1):
-            slug = await store.resolve_entity_alias(guild_id, " ".join(words[index : index + size]))
-            if slug is not None:
-                hit = (size, slug)
+        for size, alias in spans[index]:
+            if alias in matches:
+                slugs[matches[alias]] = None
+                index += size
                 break
-        if hit is None and len(words[index]) >= 3:
-            slug = await store.resolve_entity_alias(guild_id, words[index])
-            if slug is not None:
-                hit = (1, slug)
-        if hit is None:
+        else:
             index += 1
-            continue
-        size, slug = hit
-        index += size
-        if slug not in seen_slugs:
-            seen_slugs.add(slug)
-            slugs.append(slug)
+    if not slugs:
+        return ChannelOutput(channel=ChannelName.ENTITY)
 
-    ranked: list[str] = []
-    seen: set[str] = set()
-    for slug in slugs:
-        linked = await store.links_for_node(
-            guild_id,
-            NodeType.ENTITY,
-            slug,
-            active_only=True,
-            limit=limit,
-        )
-        for _row, record in linked:
-            if record.id not in seen:
-                seen.add(record.id)
-                ranked.append(record.id)
+    linked = await store.links_for_nodes(
+        guild_id, tuple((NodeType.ENTITY, slug) for slug in slugs), limit_per_node=limit
+    )
+    # Preserve query mention order regardless of backend result ordering.
+    by_slug: dict[str, list[str]] = {slug: [] for slug in slugs}
+    for row, record in linked:
+        by_slug[row.node_id].append(record.id)
+    ranked = list(dict.fromkeys(fid for ids in by_slug.values() for fid in ids))
     return ChannelOutput(
         channel=ChannelName.ENTITY,
         ranked_ids=tuple(ranked[:limit]),
@@ -219,7 +213,7 @@ async def graph_hop_channel(
     ``links_for_nodes`` per level — 2 round-trips per level regardless of
     fan-out. Each surfaced fact records the node path that reached it.
     """
-    from icelake.graph.traversal import node_key
+    from icelake.graph.traversal import group_incident, node_key, opposite_endpoint
 
     ranked: list[str] = []
     seen_facts: set[str] = set()
@@ -240,23 +234,22 @@ async def graph_hop_channel(
             tuple(frontier),
             limit_per_node=fan_out_per_node,
         )
-        by_node: dict[tuple[NodeType, str], list[RelationEdge]] = {node: [] for node in frontier}
-        for edge in edges:
-            for node in ((edge.src_type, edge.src_id), (edge.dst_type, edge.dst_id)):
-                if node in by_node:
-                    by_node[node].append(edge)
+        by_node = group_incident(frontier, edges)
         destinations: list[tuple[NodeType, str]] = []
         destination_paths: dict[str, tuple[str, ...]] = {}
         next_frontier: list[tuple[NodeType, str]] = []
         for node in frontier:
             node_path = paths.get(node_key(node[0].value, node[1]), ())
-            for edge in sorted(by_node[node], key=lambda e: -e.weight)[:fan_out_per_node]:
-                destinations.append((edge.dst_type, edge.dst_id))
-                child_key = node_key(edge.dst_type.value, edge.dst_id)
+            for edge in by_node[node][:fan_out_per_node]:
+                child = opposite_endpoint(edge, node_key(node[0].value, node[1]))
+                child_key = node_key(child[0].value, child[1])
+                if child_key in visited:
+                    continue
+                visited.add(child_key)
+                destinations.append(child)
                 destination_paths.setdefault(child_key, (*node_path, child_key))
-                if level + 1 < depth and child_key not in visited:
-                    visited.add(child_key)
-                    next_frontier.append((edge.dst_type, edge.dst_id))
+                if level + 1 < depth:
+                    next_frontier.append(child)
                     paths[child_key] = destination_paths[child_key]
         if not destinations:
             break
