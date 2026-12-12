@@ -4,6 +4,8 @@
 
 Icelake starts at `58f6370` (0.7.11). Omni starts at `19f5586`. The matching `MEMORY-V1.md` in Omni defines conversation behavior, service integration and acceptance transcripts. This plan targets a first-party chat service. The service controls its own room visibility, history and personalization rules. “Guild” means one server in that service. No dependency on Discord policy or a Discord permission API is assumed.
 
+Use the [140 behavioral scenarios](evals/SCENARIOS.md) to implement and test the plan. The [combined replay](evals/SCENARIOS.md#one-server-over-a-year) follows the same people across projects, and the [starter fixtures](evals/memory-v1-retrieval.jsonl) cover a smaller retrieval-only subset.
+
 ## The experience to build
 
 A member mentions pressing apples every fall. Months later someone else describes making juice from scratch. Omni recognizes the common activity, remembers who said each thing, and can offer a relevant connection without being asked to run a search. It can distinguish both people from someone who buys juice, hates juicing or is just asking how. Later, one member stops making juice. Omni answers differently about today and last autumn. A correction or deletion changes future answers across profiles, search and chat.
