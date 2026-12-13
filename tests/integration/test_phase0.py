@@ -216,35 +216,33 @@ class TestStoreRawMessagesPrivacy:
         from icelake.api.client import DiscordMemory
         from tests.conftest import make_config
 
-        memory = DiscordMemory(
+        async with DiscordMemory(
             make_config(
                 workers={"enabled": False},
                 privacy={"store_raw_messages": False},
             ),
             llm=None,
-        )
-        await memory.start()
-        secret = "my super secret personal information that must not be stored"
-        receipt = await memory.observe(
-            MessageEvent(
-                message_id="sec-1",
-                guild_id=GUILD,
-                channel_id="c",
-                author_id=ALICE,
-                content=secret,
-                created_at=datetime.now(UTC),
-                author_display_name="alice",
+        ) as memory:
+            secret = "my super secret personal information that must not be stored"
+            receipt = await memory.observe(
+                MessageEvent(
+                    message_id="sec-1",
+                    guild_id=GUILD,
+                    channel_id="c",
+                    author_id=ALICE,
+                    content=secret,
+                    created_at=datetime.now(UTC),
+                    author_display_name="alice",
+                )
             )
-        )
-        assert receipt.status.value == "accepted"
+            assert receipt.status.value == "accepted"
 
-        # Raw content must NOT appear in stored messages
-        row = await memory._store._db.query_one(
-            "SELECT content FROM dm_messages WHERE message_id='sec-1'",
-        )
-        if row is not None:
-            assert secret[:10] not in str(row["content"])
-        del row, secret, receipt, memory
+            # Raw content must NOT appear in stored messages
+            row = await memory._store._db.query_one(
+                "SELECT content FROM dm_messages WHERE message_id='sec-1'",
+            )
+            if row is not None:
+                assert secret[:10] not in str(row["content"])
 
     async def test_hash_only_mode_never_calls_llm(self) -> None:
         """The stored hash is not message text. Extraction must skip it, not

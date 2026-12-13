@@ -13,26 +13,12 @@ from icelake.adapters.embedders import (
     OpenAICompatEmbedder,
     build_embedder,
 )
-from icelake.adapters.in_memory.vectors import InMemoryVectorIndex
 from icelake.adapters.llm_openai_compat import OpenAICompatLLM
 from icelake.adapters.sqlite.connection import SqliteConnection
-from icelake.adapters.sqlite.vectors import SqliteVectorIndex
 from icelake.config import EmbeddingsConfig, EmbeddingsProvider, LlmConfig
 from icelake.errors import ConfigError
 from icelake.ports.llm import ChatRequest, LlmMessage
 from icelake.ports.vectors import VectorItem
-
-
-@pytest.fixture(params=["in_memory", "sqlite"])
-async def vectors(request):
-    if request.param == "in_memory":
-        index = InMemoryVectorIndex()
-    else:
-        connection = SqliteConnection("sqlite://:memory:")
-        await connection.connect()
-        index = SqliteVectorIndex(connection)
-    await index.setup()
-    yield index
 
 
 def item(item_id: str, vec: tuple[float, ...], subject: str | None = "u1") -> VectorItem:

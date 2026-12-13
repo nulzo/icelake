@@ -2,24 +2,7 @@
 
 from __future__ import annotations
 
-import pytest
-
-from icelake.adapters.in_memory.vectors import InMemoryVectorIndex
-from icelake.adapters.sqlite.connection import SqliteConnection
-from icelake.adapters.sqlite.vectors import SqliteVectorIndex
 from icelake.ports.vectors import VectorItem
-
-
-@pytest.fixture(params=["in_memory", "sqlite"])
-async def vectors(request):
-    if request.param == "in_memory":
-        index = InMemoryVectorIndex()
-    else:
-        conn = SqliteConnection("sqlite://:memory:")
-        await conn.connect()
-        index = SqliteVectorIndex(conn)
-    await index.setup()
-    yield index
 
 
 def _item(fact_id: str, subject_id: str | None, embedding: tuple[float, ...]) -> VectorItem:

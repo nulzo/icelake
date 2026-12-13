@@ -9,7 +9,11 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from icelake import DiscordMemory
+from icelake.adapters.in_memory.queue import InMemoryIngestQueue
 from icelake.adapters.mongo import MongoStore
+from icelake.adapters.sqlite.queue import SqliteIngestQueue
+from icelake.adapters.sqlite.store import SqliteStore
+from icelake.ports.queue import BatchKey, StoredMessage
 from tests.conftest import (
     ScriptedLLM,
     extraction_response,
@@ -21,21 +25,19 @@ ALICE = "100000000000000001"
 BOB = "200000000000000002"
 
 
+@pytest.mark.parametrize("store", ["sqlite"], indirect=True)
 class TestAtomicLeases:
     """P0-1/2/3: one worker per key, theft impossible, heartbeat holds."""
 
-    async def test_concurrent_claim_single_winner(self) -> None:
-        from icelake.adapters.sqlite.connection import SqliteConnection
-        from icelake.adapters.sqlite.queue import SqliteIngestQueue
+    @pytest.fixture
+    def queue(self, store: SqliteStore) -> SqliteIngestQueue:
+        return store.queue
 
-        conn = SqliteConnection("sqlite://:memory:")
-        await conn.connect()
-        await conn.ensure_schema()
-        queue = SqliteIngestQueue(conn)
+    async def test_concurrent_claim_single_winner(self, queue: SqliteIngestQueue) -> None:
         now = datetime.now(UTC)
         for i in range(6):
             await queue.put_message(_msg(f"m{i}", now))
-        key = __import__("icelake.ports.queue", fromlist=["BatchKey"]).BatchKey(
+        key = BatchKey(
             guild_id="g1",
             subject_key="u1",
         )
@@ -52,15 +54,7 @@ class TestAtomicLeases:
         assert len(winners[0].messages) == 6
         assert len(losers) == 3
 
-    async def test_heartbeat_holds_past_original_expiry(self) -> None:
-        from icelake.adapters.sqlite.connection import SqliteConnection
-        from icelake.adapters.sqlite.queue import SqliteIngestQueue
-        from icelake.ports.queue import BatchKey
-
-        conn = SqliteConnection("sqlite://:memory:")
-        await conn.connect()
-        await conn.ensure_schema()
-        queue = SqliteIngestQueue(conn)
+    async def test_heartbeat_holds_past_original_expiry(self, queue: SqliteIngestQueue) -> None:
         now = datetime.now(UTC)
         await queue.put_message(_msg("m", now))
         key = BatchKey(guild_id="g1", subject_key="u1")
@@ -82,18 +76,12 @@ class TestAtomicLeases:
         reclaimed = await queue.release_expired_leases(now + timedelta(seconds=130))
         assert reclaimed == 1
 
-    async def test_same_owner_reclaim_does_not_double_process(self) -> None:
+    async def test_same_owner_reclaim_does_not_double_process(
+        self, queue: SqliteIngestQueue
+    ) -> None:
         """Regression: a concurrent same-owner claim must NOT re-read an
         in-flight batch (the old SELECT-by-owner returned it and two workers
         extracted/committed the same messages twice)."""
-        from icelake.adapters.sqlite.connection import SqliteConnection
-        from icelake.adapters.sqlite.queue import SqliteIngestQueue
-        from icelake.ports.queue import BatchKey
-
-        conn = SqliteConnection("sqlite://:memory:")
-        await conn.connect()
-        await conn.ensure_schema()
-        queue = SqliteIngestQueue(conn)
         now = datetime.now(UTC)
         for i in range(3):
             await queue.put_message(_msg(f"m{i}", now))
@@ -112,15 +100,7 @@ class TestAtomicLeases:
         third = await queue.claim_batch(key, now=now, lease_seconds=60, owner="w2", limit=10)
         assert third.messages == ()
 
-    async def test_stolen_owner_cannot_complete(self) -> None:
-        from icelake.adapters.sqlite.connection import SqliteConnection
-        from icelake.adapters.sqlite.queue import SqliteIngestQueue
-        from icelake.ports.queue import BatchKey
-
-        conn = SqliteConnection("sqlite://:memory:")
-        await conn.connect()
-        await conn.ensure_schema()
-        queue = SqliteIngestQueue(conn)
+    async def test_stolen_owner_cannot_complete(self, queue: SqliteIngestQueue) -> None:
         now = datetime.now(UTC)
         await queue.put_message(_msg("m", now))
         key = BatchKey(guild_id="g1", subject_key="u1")
@@ -138,9 +118,7 @@ class TestAtomicLeases:
         assert await queue.complete_messages(("m",), owner="w-new") == 1
 
 
-def _msg(message_id: str, now: datetime):
-    from icelake.ports.queue import StoredMessage
-
+def _msg(message_id: str, now: datetime) -> StoredMessage:
     return StoredMessage(
         message_id=message_id,
         guild_id="g1",
@@ -158,7 +136,7 @@ class TestMongoLeaseParity:
         store = mongo_store
         for i in range(4):
             await store.queue.put_message(_msg(f"ml{i}", dt.now(UTC)))
-        key = __import__("icelake.ports.queue", fromlist=["BatchKey"]).BatchKey(
+        key = BatchKey(
             guild_id="g1",
             subject_key="u1",
         )
@@ -255,32 +233,26 @@ class TestTopStrengthBeyondCap:
 
 class TestObserveNeverRaises:
     async def test_storage_failure_returns_rejected_receipt(self) -> None:
-        class ExplodingQueue(
-            __import__(
-                "icelake.adapters.in_memory.queue",
-                fromlist=["InMemoryIngestQueue"],
-            ).InMemoryIngestQueue
-        ):
-            async def put_message(self, message):
+        class ExplodingQueue(InMemoryIngestQueue):
+            async def put_message(
+                self, message: StoredMessage, *, max_depth: int | None = None
+            ) -> bool:
                 raise RuntimeError("disk full")
 
         from icelake import MessageEvent
-        from icelake.api.client import DiscordMemory
         from icelake.models.events import ObserveStatus, RejectReason
-        from tests.conftest import make_config
 
-        memory = DiscordMemory(make_config(), llm=None, queue=ExplodingQueue())
-        await memory.start()
-        receipt = await memory.observe(
-            MessageEvent(
-                message_id="x1",
-                guild_id=GUILD,
-                channel_id="c",
-                author_id=ALICE,
-                content="anything",
-                created_at=datetime.now(UTC),
+        async with DiscordMemory(make_config(), llm=None, queue=ExplodingQueue()) as memory:
+            receipt = await memory.observe(
+                MessageEvent(
+                    message_id="x1",
+                    guild_id=GUILD,
+                    channel_id="c",
+                    author_id=ALICE,
+                    content="anything",
+                    created_at=datetime.now(UTC),
+                )
             )
-        )
         assert receipt.status is ObserveStatus.REJECTED
         assert receipt.reason is RejectReason.STORAGE_UNAVAILABLE
 
@@ -590,7 +562,6 @@ class TestReportedCrashRegression:
 
     async def test_consent_query_on_unstarted_store_raises_typed_error(self) -> None:
         """Raw store access pre-connect raises our typed error, not AssertionError."""
-        from icelake.adapters.sqlite.store import SqliteStore
         from icelake.errors import StorageUnavailableError
 
         store = SqliteStore("sqlite://:memory:")

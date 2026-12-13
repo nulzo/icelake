@@ -12,13 +12,17 @@ from uuid import uuid4
 import pytest
 
 from icelake.adapters.in_memory.store import InMemoryStore
+from icelake.adapters.in_memory.vectors import InMemoryVectorIndex
 from icelake.adapters.mongo import MongoStore
+from icelake.adapters.sqlite.connection import SqliteConnection
 from icelake.adapters.sqlite.store import SqliteStore
+from icelake.adapters.sqlite.vectors import SqliteVectorIndex
 from icelake.api.client import DiscordMemory
 from icelake.config import MemoryConfig
 from icelake.models.events import MessageEvent
 from icelake.ports.clock import FixedClock, IdGen, SystemClock, UlidIdGen
 from icelake.ports.llm import ChatRequest, ChatResponse
+from icelake.ports.vectors import VectorIndex
 
 MongoStoreFactory = Callable[[], AbstractAsyncContextManager[MongoStore]]
 
@@ -81,6 +85,23 @@ async def store(
         yield local
     finally:
         await local.close()
+
+
+@pytest.fixture(params=["in_memory", "sqlite"])
+async def vectors(request: pytest.FixtureRequest) -> AsyncIterator[VectorIndex]:
+    if request.param == "in_memory":
+        index = InMemoryVectorIndex()
+        await index.setup()
+        yield index
+        return
+    connection = SqliteConnection("sqlite://:memory:")
+    try:
+        await connection.connect()
+        sqlite_index = SqliteVectorIndex(connection)
+        await sqlite_index.setup()
+        yield sqlite_index
+    finally:
+        await connection.close()
 
 
 class ScriptedLLM:
