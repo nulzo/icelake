@@ -1,6 +1,6 @@
 [project]
 name = "icelake"
-version = "1.0.0b2"
+version = "1.0.0b3"
 description = "Accurate, scalable, cost-effective agentic memory layer for Discord bots."
 readme = "README.md"
 requires-python = ">=3.12"

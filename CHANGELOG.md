@@ -11,6 +11,17 @@ of `security`, `removed`, `deprecated`, `added`, `changed`, `fixed`.
 
 <!-- towncrier release notes start -->
 
+## [1.0.0-beta.3](https://github.com/nulzo/icelake/tree/v1.0.0-beta.3) - 2026-12-12
+
+### Added
+
+- Filter by expressed interest or active project work with `TopicIntent.INTERESTED` and `TopicIntent.WORKS_ON`. Preserve the original action on shared topics.
+
+### Fixed
+
+- Find low-ranked direct connections and shared topics on busy accounts. Community pages screen out single-person topics before spending the evidence budget. MongoDB adds a compound index on guild and entity slug.
+
+
 ## [1.0.0-beta.2](https://github.com/nulzo/icelake/tree/v1.0.0-beta.2) - 2026-12-12
 
 ### Added

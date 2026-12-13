@@ -1,1 +1,0 @@
-Find low-ranked direct connections and shared topics on busy accounts. Community pages screen out single-person topics before spending the evidence budget. MongoDB adds a compound index on guild and entity slug.
