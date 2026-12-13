@@ -17,6 +17,7 @@ from typing import Any, Concatenate
 from icelake.concurrency import TaskLock
 from icelake.consolidation.validity import summary_is_valid
 from icelake.governance import fact_fenced, fact_participants, filter_export, generation_map
+from icelake.graph.traversal import cap_incident
 from icelake.lifecycle.forget import select_forgotten_facts
 from icelake.lifecycle.prune import select_prune_victims_by_anchor
 from icelake.models.admin import ConsentState, GuildStats, PurgeReport
@@ -413,6 +414,20 @@ class InMemoryStore(EvidenceStore):
         )[:limit]
 
     @_serialized
+    async def member_fact_keys(
+        self, guild_id: str, *, before: tuple[str, str] | None, limit: int
+    ) -> tuple[tuple[str, str], ...]:
+        keys = (
+            (f.subject_id, f.id)
+            for f in self._facts.values()
+            if f.guild_id == guild_id
+            and f.subject_id
+            and f.is_active
+            and (before is None or (f.subject_id, f.id) < before)
+        )
+        return tuple(sorted(keys, reverse=True)[:limit])
+
+    @_serialized
     async def list_facts(
         self,
         guild_id: str,
@@ -731,21 +746,7 @@ class InMemoryStore(EvidenceStore):
             and edge.valid_until is None
             and ((edge.src_type, edge.src_id) in wanted or (edge.dst_type, edge.dst_id) in wanted)
         ]
-        hits.sort(key=lambda e: -e.weight)
-        results: list[RelationEdge] = []
-        per_node: dict[NodeRef, int] = {}
-        for edge in hits:
-            touches = [
-                node
-                for node in ((edge.src_type, edge.src_id), (edge.dst_type, edge.dst_id))
-                if node in wanted
-            ]
-            if any(per_node.get(node, 0) >= limit_per_node for node in touches):
-                continue
-            for node in touches:
-                per_node[node] = per_node.get(node, 0) + 1
-            results.append(edge)
-        return tuple(results)
+        return cap_incident(wanted, hits, limit_per_node)
 
     @_serialized
     async def edges_to_nodes(
@@ -851,6 +852,10 @@ class InMemoryStore(EvidenceStore):
                     "fact_count": record.fact_count + delta,
                 }
             )
+
+    @_serialized
+    async def get_entities(self, guild_id: str, slugs: tuple[str, ...]) -> tuple[EntityRecord, ...]:
+        return tuple(e for s in dict.fromkeys(slugs) if (e := self._entities.get((guild_id, s))))
 
     @_serialized
     async def get_entity(self, guild_id: str, slug: str) -> EntityRecord | None:

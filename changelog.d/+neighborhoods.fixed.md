@@ -1,0 +1,1 @@
+Rank batched graph reads separately for each requested endpoint so a busy account cannot consume the entire result window. The MongoDB adapter uses the `$topN` accumulator. SQLite uses window functions.

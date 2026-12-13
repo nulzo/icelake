@@ -159,6 +159,14 @@ class MemoryStore(EvidenceStore, Protocol):
         """Active facts citing this message, for source invalidation in a transaction."""
         ...
 
+    async def member_fact_keys(
+        self, guild_id: str, *, before: tuple[str, str] | None, limit: int
+    ) -> tuple[tuple[str, str], ...]:
+        """Internal active (member, fact) keys, descending, exclusive boundary.
+
+        These keys precede governance and visibility checks. Never expose them to callers.
+        """
+
     async def list_facts(
         self,
         guild_id: str,
@@ -324,6 +332,9 @@ class MemoryStore(EvidenceStore, Protocol):
     ) -> EntityRecord: ...
 
     async def bump_entity_facts(self, guild_id: str, slug: str, delta: int = 1) -> None: ...
+
+    async def get_entities(self, guild_id: str, slugs: tuple[str, ...]) -> tuple[EntityRecord, ...]:
+        """Batch lookup of existing graph nodes for identity and topic classification."""
 
     async def get_entity(self, guild_id: str, slug: str) -> EntityRecord | None: ...
 

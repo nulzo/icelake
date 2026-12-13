@@ -10,6 +10,7 @@ from typing import Any
 from icelake.adapters.sqlite.connection import SqliteConnection, dumps, iso
 from icelake.adapters.sqlite.store_facts import parse_moment
 from icelake.governance import fact_fenced, generation_map
+from icelake.graph.traversal import cap_incident
 from icelake.models.facts import FactRecord
 from icelake.models.graph import (
     EdgeKind,
@@ -399,37 +400,27 @@ class IdentityGraphMixin:
         *,
         limit_per_node: int = 50,
     ) -> tuple[RelationEdge, ...]:
-        if not nodes:
+        if not nodes or limit_per_node < 1:
             return ()
         unique = tuple(dict.fromkeys(nodes))
         marks = ",".join("(?,?)" for _ in unique)
-        params: list[object] = [guild_id]
-        for _ in range(2):  # src IN (...) first, then dst IN (...)
-            for node_type, node_id in unique:
-                params.extend([node_type.value, node_id])
+        params = [v for t, uid in unique for v in (t.value, uid)]
         rows = await self._db.query(
-            f"""SELECT * FROM dm_relations
-                WHERE guild_id=? AND valid_until IS NULL
-                  AND ((src_type, src_id) IN ({marks}) OR (dst_type, dst_id) IN ({marks}))
-                ORDER BY weight DESC LIMIT ?""",
-            (*params, limit_per_node * len(unique)),
+            f"""WITH wanted(kind, key) AS (VALUES {marks}),
+                ranked AS (
+                    SELECT edge_id, ROW_NUMBER() OVER (
+                        PARTITION BY kind, key
+                        ORDER BY weight DESC, dst_type DESC, src_type DESC, src_id, dst_id, verb
+                    ) AS position
+                    FROM wanted JOIN dm_relations
+                      ON ((src_type=kind AND src_id=key) OR (dst_type=kind AND dst_id=key))
+                    WHERE guild_id=? AND valid_until IS NULL
+                )
+                SELECT * FROM dm_relations
+                WHERE edge_id IN (SELECT edge_id FROM ranked WHERE position<=?)""",
+            (*params, guild_id, limit_per_node),
         )
-        results: list[RelationEdge] = []
-        per_node: dict[tuple[str, str], int] = {}
-        wanted = {(t.value, i) for t, i in unique}
-        for row in rows:
-            edge = self._edge_from_row(row)
-            touches = [
-                key
-                for key in ((edge.src_type.value, edge.src_id), (edge.dst_type.value, edge.dst_id))
-                if key in wanted
-            ]
-            if any(per_node.get(key, 0) >= limit_per_node for key in touches):
-                continue
-            for key in touches:
-                per_node[key] = per_node.get(key, 0) + 1
-            results.append(edge)
-        return tuple(results)
+        return cap_incident(unique, (self._edge_from_row(r) for r in rows), limit_per_node)
 
     async def edges_to_nodes(
         self,
@@ -545,21 +536,29 @@ class IdentityGraphMixin:
         )
 
     async def get_entity(self, guild_id: str, slug: str) -> EntityRecord | None:
-        row = await self._db.query_one(
-            "SELECT * FROM dm_entities WHERE guild_id=? AND slug=?",
-            (guild_id, slug),
+        rows = await self.get_entities(guild_id, (slug,))
+        return rows[0] if rows else None
+
+    async def get_entities(self, guild_id: str, slugs: tuple[str, ...]) -> tuple[EntityRecord, ...]:
+        if not slugs:
+            return ()
+        marks = ",".join("?" for _ in slugs)
+        rows = await self._db.query(
+            f"SELECT * FROM dm_entities WHERE guild_id=? AND slug IN ({marks})",
+            (guild_id, *slugs),
         )
-        if row is None:
-            return None
-        return EntityRecord(
-            guild_id=guild_id,
-            slug=row["slug"],
-            name=row["name"],
-            kind=row["kind"],
-            aliases=tuple(json.loads(row["aliases_json"] or "[]")),
-            fact_count=int(row["fact_count"]),
-            linked_user_id=row["linked_user_id"],
-            summary=row["summary"] or "",
+        return tuple(
+            EntityRecord(
+                guild_id=guild_id,
+                slug=row["slug"],
+                name=row["name"],
+                kind=row["kind"],
+                aliases=tuple(json.loads(row["aliases_json"] or "[]")),
+                fact_count=int(row["fact_count"]),
+                linked_user_id=row["linked_user_id"],
+                summary=row["summary"] or "",
+            )
+            for row in rows
         )
 
     async def resolve_entity_alias(self, guild_id: str, alias_norm: str) -> str | None:

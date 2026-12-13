@@ -17,6 +17,7 @@ Use the [140 behavioral scenarios](evals/SCENARIOS.md) to implement and test the
 * [Topic filters](src/icelake/graph/topics.py) distinguish practice, enjoyment, ownership, discussion, plans, former activity and first-hand experience. Exact aliases apply on reads. For example, set `retrieval.topics.groups` to `[["NixOS", "Nix OS"]]`. The first term supplies the canonical key. Removing a group restores separate results. Library defaults are empty. Configured equivalences apply to every server using that configuration.
 * [Recurring discussion](src/icelake/graph/episodes.py) requires three sessions on at least two UTC dates in the trailing 90 days. A gap of at least 30 minutes starts another session. Only dated primary messages by the member on eligible discussion relations qualify. Activity, enjoyment and availability each need separate evidence. This conservative count can miss older episodes outside the current citation and graph views, or contributions that produced no typed relation.
 * `DiscordMemory.profile_page` pages through a single member's history in descending creation-ID order. Its cursor is the last returned fact ID, so edits, reinforcement or deletion of that row do not move the boundary. A call examines at most 16 pages of 128 candidates. If no eligible item is found before that budget runs out it reports an incomplete search. For imported IDs the order is lexical and may differ from message time.
+* [Community overview](src/icelake/graph/community.py) discovers accounts from visible, firsthand memories. It preserves per-account highlights, direction on direct edges, and differing positions on shared topics. Batched neighborhoods rank separately per endpoint before limiting. No profile materialization, provider call, replay or new index is needed. The [API guide](README.md#community-overview) describes page bounds and verification.
 
 ### Storage and rollout for this increment
 
@@ -24,7 +25,7 @@ SQLite applies additive schema 7. MongoDB creates `dm_supports`, forward and rev
 
 Stop older writers before enabling the new library. Take and test a native snapshot of the whole deployment first. Logical guild exports contain the visible citations and omit the separate support ledger. For rollback restore the coordinated pre-upgrade snapshot before restarting the previous writers. Do not open a v7 SQLite file with a v6 writer.
 
-Custom storage implementations need the [support contract](src/icelake/support.py), reverse lookup in `facts_for_source`, indexed `topic_page` and `list_facts(newest_first=...)`, along with the previous batched source, consent and alias reads. Purge and transaction rollback include the support ledger. See [store regressions](tests/integration/test_support_and_discovery.py), [thread tests](tests/integration/test_dialogue_memory.py) and the matching Omni branch.
+Custom storage implementations need `member_fact_keys`, `get_entities`, the [support contract](src/icelake/support.py), reverse lookup in `facts_for_source`, indexed `topic_page` and `list_facts(newest_first=...)`, along with the previous batched source, consent and alias reads. Purge and transaction rollback include the support ledger. See [store regressions](tests/integration/test_support_and_discovery.py), [thread tests](tests/integration/test_dialogue_memory.py) and the matching Omni branch.
 
 ### Local graph check on 12 December
 
@@ -36,6 +37,8 @@ A disposable, single-node MongoDB replica on the development machine held 20,000
 | Find the five common activities of five rotating members | 12.03 ms | 14.60 ms | 20.50 ms |
 
 This measures the local graph API with warm indexes, a uniform dataset and one caller. No provider calls, chat formatting or Pi measurements are included. Concurrent load, heavily skewed hubs and production histories remain rollout checks.
+
+A separate local test loaded 200 synthetic accounts with 100 facts and 100 equally weighted game edges each. All accounts shared the same activities. A single sequential pass over 25 pages of eight accounts returned 200 distinct accounts. Initially the graph covered only three per page because a global database limit was applied before per-account limits. Ranking within each endpoint first covered all eight in the graph on every page. Median page time rose from 142 ms to 165 ms with the added evidence. These timings cover Icelake reads on a local MongoDB replica only. They exclude Omni output, concurrency and the Pi. See the [uneven neighborhood regression](tests/integration/test_community.py).
 
 The remaining sections describe the target. Automatic project timelines, calibrated callbacks, deeper episode reconstruction, historical replay and production load targets still need separate validation.
 

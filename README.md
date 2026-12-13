@@ -226,6 +226,51 @@ Name-binding is the other split: Bob saying "nolan's last name is gregory" must 
 
 Mapped knobs live in `MODELS` in [`examples/bench_models.py`](examples/bench_models.py): mandatory-thinking models get the cheapest allowed effort (`low` / `minimal`), GPT-5.x omits temperature, models that 404 on `json_schema` use `structured_outputs=json_object`. Holdovers are `aug29-full-models`. Challengers averaged into n=2 are `aug30-challengers`.
 
+## Community overview
+
+Use `DiscordMemory.community_page` to find people the bot remembers and explore their connections.
+Server facts alone cover community events and culture. A profile requires a stable
+subject ID and a visible statement authored by that account. The result describes
+historical speakers and makes no assertion about current server membership.
+
+```python
+from icelake.permissions import Audience
+
+destination = Audience(channel_id=room_id, requester_id=sender_id)
+page = await memory.community_page(gid, audience=destination, limit=8)
+for user_id, facts in page.profiles.items():
+    print(user_id, [fact.id for fact in facts])
+for edge in page.connections:
+    print(edge.src_id, edge.verb, edge.dst_type, edge.dst_id, edge.evidence_fact_ids)
+if page.next_cursor:
+    following = await memory.community_page(
+        gid, audience=destination, limit=8, cursor=page.next_cursor
+    )
+```
+
+* A page contains up to 20 accounts by descending ID, with up to three highlights
+  per account. The cursor is the last returned account. Keep it scoped to the same
+  server and destination. Membership, access, corrections and deletions can change
+  between pages. The page length is never a server population count.
+* A read inspects at most 16 windows of 128 active keys and samples up to 32
+  eligible facts per account. If the budget runs out before any account can be
+  returned, the method raises `StorageUnavailableError`. An authorization failure
+  raises `MemoryAccessError`. A restricted room contributes no evidence.
+* The graph samples 32 incident edges per account, checks up to 1,024 evidence
+  IDs, and selects at most ten direct edges and five shared topics among accounts
+  on this page. Source and destination retain direction. A shared topic can
+  include opposing views. Inspect each verb. A missing connection in this sample
+  does not establish absence. Use the focused queries for specific pairs.
+* Before publishing, re-read selected facts with `visible_facts(..., strict=True)`
+  for the same audience and check profile snapshots and edge `evidence_versions`.
+  These receipts are request-local. The first evidence ID is a qualifying fact
+  for the displayed connection. Verify every ID, including the remaining support.
+
+Custom stores must implement the two additional [storage methods](src/icelake/ports/store.py)
+`member_fact_keys` and `get_entities`. Internal candidate keys can refer to restricted
+accounts. Only the authorized result belongs in chat. Batched graph queries
+require window functions on SQLite and the `$topN` accumulator on MongoDB.
+
 ## Graph explorer
 
 A self-contained HTML canvas over the public API: users, entities, typed

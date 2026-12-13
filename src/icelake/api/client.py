@@ -25,6 +25,7 @@ from icelake.citations import Citations
 from icelake.config import MemoryConfig, StorageBackend
 from icelake.consolidation.service import ConsolidationService
 from icelake.errors import ConfigError, StorageUnavailableError
+from icelake.graph.community import CommunityPage, CommunityReader
 from icelake.identity.aliases import strongest_alias
 from icelake.identity.guards import BotGuard, ConsentPolicy, SubjectGate
 from icelake.ingest.pipeline import SERVER_SUBJECT_KEY, IngestPipeline
@@ -921,6 +922,36 @@ class DiscordMemory:
                 if versions.get(sf.fact.id) == sf.fact.version
             )
         citations.retain_memory(allowed)
+
+    async def community_page(
+        self,
+        guild_id: str,
+        *,
+        audience: Audience,
+        limit: int = 10,
+        cursor: str | None = None,
+    ) -> CommunityPage:
+        """Browse accounts with firsthand evidence visible at this destination.
+
+        Continue after the last account with next_cursor. Only this page's accounts
+        can anchor the sampled graph. A mention alone never establishes membership.
+        """
+        if not 1 <= limit <= 20:
+            raise ValueError("Supply a community page size between 1 and 20")
+        if audience is None:
+            raise MemoryAccessError(AccessStatus.RESTRICTED)
+        await self.ensure_started()
+
+        async def read(ids: tuple[str, ...]) -> tuple[FactRecord, ...]:
+            try:
+                return await self.visible_facts(guild_id, ids, audience=audience, strict=True)
+            except MemoryAccessError as exc:
+                if exc.status is AccessStatus.RESTRICTED:
+                    return ()
+                raise
+
+        reader = CommunityReader(self._store, guild_id, read, self.config.retrieval.topics)
+        return await reader.page(limit, cursor)
 
     async def profile_page(
         self,

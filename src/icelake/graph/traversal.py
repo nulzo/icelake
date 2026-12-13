@@ -19,6 +19,31 @@ def node_key(node_type_value: str, node_id: str) -> str:
     return f"{node_type_value}:{node_id}"
 
 
+def cap_incident(
+    nodes: Iterable[tuple[NodeType, str]], edges: Iterable[RelationEdge], limit: int
+) -> tuple[RelationEdge, ...]:
+    """Merge ranked neighborhoods. Shared edges consume a slot at both selected ends."""
+    remaining = dict.fromkeys(nodes, limit)
+    result = []
+    for edge in sorted(
+        dict.fromkeys(edges),
+        key=lambda e: (
+            -e.weight,
+            e.dst_type is NodeType.ENTITY,
+            e.src_type is NodeType.ENTITY,
+            e.src_id,
+            e.dst_id,
+            e.verb,
+        ),
+    ):
+        touched = {(edge.src_type, edge.src_id), (edge.dst_type, edge.dst_id)} & remaining.keys()
+        if touched and all(remaining[node] > 0 for node in touched):
+            result.append(edge)
+            for node in touched:
+                remaining[node] -= 1
+    return tuple(result)
+
+
 def group_incident(
     nodes: Iterable[tuple[NodeType, str]], edges: tuple[RelationEdge, ...]
 ) -> dict[tuple[NodeType, str], list[RelationEdge]]:

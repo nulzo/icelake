@@ -60,6 +60,7 @@ from icelake.errors import (
     SubjectNotAllowedError,
     WorkerNotRunningError,
 )
+from icelake.graph.community import CommunityPage
 from icelake.models import (
     CHANNELS_ALL,
     CHANNELS_DEFAULT,
@@ -181,6 +182,7 @@ __all__ = [
     "CitationVerifier",
     "Citations",
     "CommandAction",
+    "CommunityPage",
     "ComponentDegraded",
     "ConfigError",
     "DiscordMemory",

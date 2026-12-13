@@ -35,6 +35,7 @@ from icelake.adapters.mongo.queue import CLAIMED
 from icelake.consolidation.validity import summary_is_valid
 from icelake.errors import StorageUnavailableError
 from icelake.governance import fact_fenced, filter_export, generation_map
+from icelake.graph.traversal import cap_incident
 from icelake.lifecycle.forget import select_forgotten_facts
 from icelake.lifecycle.prune import select_prune_victims_by_anchor
 from icelake.models.admin import ConsentState, GuildStats, PurgeReport
@@ -560,6 +561,24 @@ class MongoStore(EvidenceStore):
             docs.extend(await (await self.db["dm_supports"].aggregate(pipeline)).to_list(limit))
         return tuple(fact_from_doc(doc) for doc in docs)
 
+    async def member_fact_keys(
+        self, guild_id: str, *, before: tuple[str, str] | None, limit: int
+    ) -> tuple[tuple[str, str], ...]:
+        query: dict[str, Any] = {"guild_id": guild_id, "subject_id": {"$gt": ""}, **self._ACTIVE}
+        if before:
+            uid, fid = before
+            query["$or"] = [
+                {"subject_id": {"$lt": uid}},
+                {"subject_id": uid, "_id": {"$lt": fid}},
+            ]
+        cursor = (
+            self.db["dm_facts"]
+            .find(query, {"subject_id": 1})
+            .sort([("subject_id", -1), ("_id", -1)])
+            .limit(limit)
+        )
+        return tuple([(d["subject_id"], d["_id"]) async for d in cursor])
+
     async def list_facts(
         self,
         guild_id: str,
@@ -938,43 +957,36 @@ class MongoStore(EvidenceStore):
     async def incident_edges_many(
         self,
         guild_id: str,
-        nodes: tuple[Any, ...],
+        nodes: tuple[tuple[NodeType, str], ...],
         *,
         limit_per_node: int = 50,
     ) -> tuple[RelationEdge, ...]:
-        if not nodes:
+        if not nodes or limit_per_node < 1:
             return ()
-        unique = tuple(dict.fromkeys(nodes))
-        wanted = {(getattr(t, "value", t), i) for t, i in unique}
+        wanted = [[kind.value, uid] for kind, uid in dict.fromkeys(nodes)]
         clauses = [
-            clause
-            for node_value, node_id in wanted
-            for clause in (
-                {"src_type": node_value, "src_id": node_id},
-                {"dst_type": node_value, "dst_id": node_id},
-            )
+            {f"{side}_type": kind, f"{side}_id": uid}
+            for kind, uid in wanted
+            for side in ("src", "dst")
         ]
-        cursor = (
-            self.db["dm_relations"]
-            .find({"guild_id": guild_id, "valid_until": None, "$or": clauses})
-            .sort("weight", -1)
-            .limit(limit_per_node * len(unique))
-        )
-        results: list[RelationEdge] = []
-        per_node: dict[tuple[str, str], int] = {}
-        async for doc in cursor:
-            edge = relation_from_doc(doc)
-            touches = [
-                key
-                for key in ((edge.src_type.value, edge.src_id), (edge.dst_type.value, edge.dst_id))
-                if key in wanted
-            ]
-            if any(per_node.get(key, 0) >= limit_per_node for key in touches):
-                continue
-            for key in touches:
-                per_node[key] = per_node.get(key, 0) + 1
-            results.append(edge)
-        return tuple(results)
+        # Rank within each requested endpoint before limiting. A single busy
+        # account could otherwise fill the entire batch before the per-node cap.
+        endpoints = [["$src_type", "$src_id"], ["$dst_type", "$dst_id"]]
+        order = {"weight": -1, "dst_type": -1, "src_type": -1, "src_id": 1, "dst_id": 1, "verb": 1}
+        pipeline: list[dict[str, Any]] = [
+            {"$match": {"guild_id": guild_id, "valid_until": None, "$or": clauses}},
+            {"$set": {"anchors": {"$setIntersection": [endpoints, {"$literal": wanted}]}}},
+            {"$unwind": "$anchors"},
+            {
+                "$group": {
+                    "_id": "$anchors",
+                    "edges": {"$topN": {"n": limit_per_node, "sortBy": order, "output": "$$ROOT"}},
+                }
+            },
+        ]
+        cursor = await self.db["dm_relations"].aggregate(pipeline)
+        hits = [relation_from_doc(e) async for group in cursor for e in group["edges"]]
+        return cap_incident(nodes, hits, limit_per_node)
 
     async def edges_to_nodes(
         self,
@@ -1088,6 +1100,12 @@ class MongoStore(EvidenceStore):
             {"guild_id": guild_id, "slug": slug},
             {"$inc": {"fact_count": delta}},
         )
+
+    async def get_entities(self, guild_id: str, slugs: tuple[str, ...]) -> tuple[EntityRecord, ...]:
+        if not slugs:
+            return ()
+        cursor = self.db["dm_entities"].find({"guild_id": guild_id, "slug": {"$in": list(slugs)}})
+        return tuple([entity_from_doc(doc) async for doc in cursor])
 
     async def get_entity(self, guild_id: str, slug: str) -> EntityRecord | None:
         doc = await self.db["dm_entities"].find_one(

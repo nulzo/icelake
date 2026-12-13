@@ -357,6 +357,19 @@ class FactsMixin:
         )
         return tuple(record_from_row(row) for row in rows)
 
+    async def member_fact_keys(
+        self, guild_id: str, *, before: tuple[str, str] | None, limit: int
+    ) -> tuple[tuple[str, str], ...]:
+        seek = " AND (subject_id, id) < (?, ?)" if before else ""
+        rows = await self._db.query(
+            "SELECT subject_id, id FROM dm_facts WHERE guild_id=? AND subject_id>'' "
+            "AND valid_until IS NULL AND superseded_by_id IS NULL"
+            + seek
+            + " ORDER BY subject_id DESC, id DESC LIMIT ?",
+            (guild_id, *(before or ()), limit),
+        )
+        return tuple((row["subject_id"], row["id"]) for row in rows)
+
     async def list_facts(
         self,
         guild_id: str,
