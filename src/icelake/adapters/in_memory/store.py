@@ -932,6 +932,10 @@ class InMemoryStore:
         return (guild_id, user_id) in self._opt_outs
 
     @_serialized
+    async def opted_out_ids(self, guild_id: str, user_ids: tuple[str, ...]) -> frozenset[str]:
+        return frozenset(uid for uid in user_ids if (guild_id, uid) in self._opt_outs)
+
+    @_serialized
     async def consent_state(self, guild_id: str, user_id: str) -> ConsentState:
         return self._governance.get(
             (guild_id, user_id),

@@ -382,6 +382,9 @@ class MemoryStore(Protocol):
 
     async def get_opt_out(self, guild_id: str, user_id: str) -> bool: ...
 
+    async def opted_out_ids(self, guild_id: str, user_ids: tuple[str, ...]) -> frozenset[str]:
+        """Return only IDs currently opted out in this guild, including legacy opt-outs."""
+
     async def consent_state(self, guild_id: str, user_id: str) -> ConsentState:
         """Durable consent flag and erasure generation for one user."""
         ...

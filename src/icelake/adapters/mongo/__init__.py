@@ -1109,6 +1109,26 @@ class MongoStore:
         state = await self.consent_state(guild_id, user_id)
         return state.opted_out
 
+    async def opted_out_ids(self, guild_id: str, user_ids: tuple[str, ...]) -> frozenset[str]:
+        if not user_ids:
+            return frozenset()
+        # A current governance row takes precedence over a legacy opt-out, even
+        # for an explicit opt-in. Match consent_state without a read per user.
+        cursor = self.db["dm_governance"].find(
+            {"guild_id": guild_id, "user_id": {"$in": list(user_ids)}},
+            {"user_id": True, "opted_out": True, "_id": False},
+        )
+        flags = {doc["user_id"]: bool(doc.get("opted_out", False)) async for doc in cursor}
+        missing = set(user_ids).difference(flags)
+        if missing:
+            legacy = self.db["dm_optouts"].find(
+                {"guild_id": guild_id, "user_id": {"$in": list(missing)}},
+                {"user_id": True, "_id": False},
+            )
+            async for doc in legacy:
+                flags[doc["user_id"]] = True
+        return frozenset(uid for uid, blocked in flags.items() if blocked)
+
     async def consent_state(self, guild_id: str, user_id: str) -> ConsentState:
         doc = await self.db["dm_governance"].find_one(
             {"guild_id": guild_id, "user_id": user_id},

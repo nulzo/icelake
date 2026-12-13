@@ -181,6 +181,23 @@ class TestMongoConformance:
         assert report.facts_removed >= 1
 
 
+async def test_batched_consent_respects_legacy_and_explicit_opt_in(store: MongoStore) -> None:
+    await store.set_opt_out("g", "unblocked", False)
+    await store.set_opt_out("g", "blocked", True)
+    await store.db["dm_optouts"].insert_many(
+        [
+            {"guild_id": "g", "user_id": "legacy"},
+            {"guild_id": "g", "user_id": "unblocked"},
+            {"guild_id": "other", "user_id": "absent"},
+        ]
+    )
+    ids = ("unblocked", "blocked", "legacy", "absent", "unknown")
+    assert await store.opted_out_ids("g", ids) == {"blocked", "legacy"}
+    assert await store.opted_out_ids("g", ids) == {
+        uid for uid in ids if await store.get_opt_out("g", uid)
+    }
+
+
 async def test_concurrent_governance_updates_do_not_lose_erasure_or_consent(
     store: MongoStore,
 ) -> None:

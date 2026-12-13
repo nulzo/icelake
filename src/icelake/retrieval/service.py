@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from datetime import UTC, datetime
 from typing import Any
 
 from icelake.config import RetrievalConfig
 from icelake.governance import fact_participants
-from icelake.identity.guards import BotGuard
+from icelake.identity.guards import BotGuard, ConsentPolicy, SubjectGate
 from icelake.lifecycle.strength import retention, strength_signal
 from icelake.models.facts import FactRecord
 from icelake.models.retrieval import (
@@ -53,7 +53,7 @@ class RecallService:
         reranker: Reranker | None = None,
         config: RetrievalConfig,
         guard: BotGuard | None = None,
-        is_subject_blocked: Any = None,
+        is_subject_blocked: Callable[[str, str], Awaitable[bool]] | None = None,
         on_recalled: Any = None,
         clock: Clock | None = None,
         stability_days: float = 1.0,
@@ -65,7 +65,7 @@ class RecallService:
         self._embedder = embedder
         self._reranker = reranker
         self._config = config
-        self._guard = guard
+        self._subjects = SubjectGate(guard or BotGuard(), ConsentPolicy(store))
         self._is_subject_blocked = is_subject_blocked
         self._on_recalled = on_recalled
         self._clock = clock
@@ -161,10 +161,7 @@ class RecallService:
             if visibility.status is not AccessStatus.READY:
                 return _access_failure(visibility.status)
             pool_records = visibility.facts
-        eligibility: dict[str, bool] = {}
-        pool_records = tuple(
-            [record for record in pool_records if await self._eligible(query, record, eligibility)]
-        )
+        pool_records = await self._eligible_records(query, pool_records)
         eligible_ids = {record.id for record in pool_records}
         fused = [candidate for candidate in fused if candidate.fact_id in eligible_ids]
         semantic_map: dict[str, float] = {}
@@ -197,6 +194,13 @@ class RecallService:
         scored, rerank_scores, rerank_failed = await self._apply_reranker(
             query, scored, pool_records
         )
+        if self._reranker is not None and query.use_reranker and query.text and scored:
+            # Provider I/O gives edits, withdrawals and purges time to land.
+            # Scores apply only to the exact versions we sent for ranking.
+            snapshots = {fact.id: fact for fact in pool_records}
+            current = await self._store.get_facts(query.guild_id, tuple(snapshots))
+            unchanged = tuple(fact for fact in current if snapshots.get(fact.id) == fact)
+            pool_records = await self._eligible_records(query, unchanged)
         hop_paths: dict[str, tuple[str, ...]] = {}
         for out in outputs:
             hop_paths.update(out.hop_paths)
@@ -207,7 +211,6 @@ class RecallService:
             records=pool_records,
             rerank_scores=rerank_scores,
             hop_paths=hop_paths,
-            eligibility={} if self._reranker is not None and query.text else eligibility,
         )
         if rerank_failed:
             result = result.model_copy(
@@ -215,28 +218,28 @@ class RecallService:
             )
         return result
 
-    async def _eligible(
-        self, query: RecallQuery, record: FactRecord, eligibility: dict[str, bool]
-    ) -> bool:
-        if record.guild_id != query.guild_id:
-            return False
-        if query.scope is Scope.SERVER and record.subject_id is not None:
-            return False
+    async def _eligible_records(
+        self, query: RecallQuery, records: tuple[FactRecord, ...]
+    ) -> tuple[FactRecord, ...]:
+        """Screen the whole candidate pool before any external ranking call."""
         moment = query.as_of or (self._clock.now() if self._clock else datetime.now(UTC))
-        if not record.is_valid_at(moment) or (query.as_of is None and not record.is_active):
-            return False
-        participants = fact_participants(record)
-        for subject in participants:
-            if subject in query.exclude_ids or (self._guard and self._guard.is_bot(subject)):
-                return False
-            if subject not in eligibility:
-                eligibility[subject] = not (
-                    self._is_subject_blocked is not None
-                    and await self._is_subject_blocked(query.guild_id, subject)
-                )
-            if not eligibility[subject]:
-                return False
-        return True
+        excluded = set(query.exclude_ids)
+        candidates = tuple(
+            record
+            for record in records
+            if record.guild_id == query.guild_id
+            and (query.scope is not Scope.SERVER or record.subject_id is None)
+            and record.is_valid_at(moment)
+            and (query.as_of is not None or record.is_active)
+            and (not excluded or not excluded.intersection(fact_participants(record)))
+        )
+        visible = await self._subjects.filter_records(query.guild_id, candidates)
+        if self._is_subject_blocked is None:
+            return visible
+        # A caller may supply additional application-specific restrictions.
+        users = dict.fromkeys(uid for row in visible for uid in fact_participants(row))
+        blocked = {uid for uid in users if await self._is_subject_blocked(query.guild_id, uid)}
+        return tuple(row for row in visible if not blocked.intersection(fact_participants(row)))
 
     async def _apply_reranker(
         self,
@@ -481,7 +484,6 @@ class RecallService:
         records: tuple[FactRecord, ...],
         rerank_scores: dict[str, float] | None = None,
         hop_paths: dict[str, tuple[str, ...]] | None = None,
-        eligibility: dict[str, bool] | None = None,
     ) -> RecallResult:
         fact_ids = [fact_id for fact_id, score, _, _ in scored]
         if query.audience is not None:
@@ -499,14 +501,11 @@ class RecallService:
         facts: list[ScoredFact] = []
         warnings = [RecallWarning.DEGRADED_CHANNEL] if degraded else []
         trimmed = False
-        eligibility = eligibility if eligibility is not None else {}
         for fact_id in fact_ids:
             record = by_id.get(fact_id)
             if record is None:
                 continue
             if scores[fact_id] < query.min_score:
-                continue
-            if not await self._eligible(query, record, eligibility):
                 continue
             cap_key = record.subject_id or "__server__"
             if per_subject.get(cap_key, 0) >= query.max_per_subject:

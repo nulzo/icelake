@@ -352,6 +352,38 @@ async def test_ineligible_candidates_never_cross_reranker_boundary(scope: str) -
     assert all(count <= 2 for count in checks.values())
 
 
+@pytest.mark.parametrize("failure", [False, True])
+async def test_withdrawal_mid_rerank_never_returns_a_stale_source(make_client, failure):
+    client, _ = make_client(llm=False)
+    await client.start()
+    await client.facts.remember(
+        guild_id=GUILD,
+        subject_id=ALICE,
+        text="Alice plays tennis on Tuesdays",
+        source_refs=(SourceRef(guild_id=GUILD, channel_id="2", author_id=ALICE, message_id="100"),),
+    )
+    await client.facts.remember(
+        guild_id=GUILD,
+        subject_id=ALICE,
+        text="Alice plays tennis on Saturdays",
+    )
+    calls = []
+
+    class DeleteDuringRanking:
+        async def score(self, query, documents):
+            calls.append(documents)
+            await client.delete_source(GUILD, "100")
+            if failure:
+                raise TimeoutError
+            return tuple(0.9 for _ in documents)
+
+    client._reranker = DeleteDuringRanking()
+    result = await client.recall(RecallQuery(guild_id=GUILD, subject_ids=(ALICE,), text="tennis"))
+    assert len(calls) == 1 and len(calls[0]) == 2
+    assert [item.fact.text for item in result.facts] == ["Alice plays tennis on Saturdays"]
+    await client.close()
+
+
 async def test_consent_changed_during_rerank_is_checked_again(make_client) -> None:
     client, _ = make_client(llm=False)
     await client.start()

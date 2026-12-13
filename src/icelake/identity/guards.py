@@ -6,10 +6,9 @@ recalled. ``user_id=None`` (server scope) is always allowed.
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Iterable
 
-from icelake.governance import fact_participants
+from icelake.governance import blocked_participants, fact_participants
 from icelake.models.facts import FactRecord
 from icelake.ports.store import MemoryStore
 
@@ -47,6 +46,10 @@ class ConsentPolicy:
     async def is_blocked(self, guild_id: str, user_id: str) -> bool:
         return await self._store.get_opt_out(guild_id, user_id)
 
+    async def blocked_ids(self, guild_id: str, user_ids: tuple[str, ...]) -> frozenset[str]:
+        """Resolve current opt-outs in bounded batches without per-user tasks."""
+        return await blocked_participants(self._store, guild_id, user_ids)
+
 
 class SubjectGate:
     """Combined admission check for making a subject out of a user id."""
@@ -63,10 +66,9 @@ class SubjectGate:
         return not await self._consent.is_blocked(guild_id, user_id)
 
     async def allowed_ids(self, guild_id: str, user_ids: Iterable[str]) -> frozenset[str]:
-        """Check each distinct participant once for a bounded result set."""
-        unique = tuple(dict.fromkeys(user_ids))
-        allowed = await asyncio.gather(*(self.allows(guild_id, uid) for uid in unique))
-        return frozenset(uid for uid, ok in zip(unique, allowed, strict=True) if ok)
+        """Apply the bot guard locally and query durable consent once per batch."""
+        humans = self._guard.exclude(user_ids)
+        return frozenset(humans) - await self._consent.blocked_ids(guild_id, humans)
 
     async def filter_records(
         self, guild_id: str, records: tuple[FactRecord, ...]

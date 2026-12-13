@@ -10,6 +10,8 @@ since advanced fences the row out, regardless of which process wrote it.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+from itertools import batched
 from typing import Protocol
 
 from icelake.models.facts import FactRecord
@@ -75,8 +77,22 @@ async def participants_current(
     return await store.governance_generations(guild_id, unique)
 
 
-class ExportGovernanceReader(GovernanceReader, Protocol):
-    async def get_opt_out(self, guild_id: str, user_id: str) -> bool: ...
+class ConsentReader(Protocol):
+    async def opted_out_ids(self, guild_id: str, user_ids: tuple[str, ...]) -> frozenset[str]: ...
+
+
+async def blocked_participants(
+    store: ConsentReader, guild_id: str, participants: Iterable[str]
+) -> frozenset[str]:
+    """Bound storage requests even for large exports. Never cache across reads."""
+    blocked: set[str] = set()
+    for batch in batched(dict.fromkeys(participants), 512):
+        blocked.update(await store.opted_out_ids(guild_id, batch))
+    return frozenset(blocked)
+
+
+class ExportGovernanceReader(GovernanceReader, ConsentReader, Protocol):
+    """Read both erasure generations and opt-outs for an export."""
 
 
 async def filter_export(
@@ -96,7 +112,7 @@ async def filter_export(
         for kind, uid in ((edge.src_type, edge.src_id), (edge.dst_type, edge.dst_id))
         if kind is NodeType.USER
     )
-    blocked = {uid for uid in participants if await store.get_opt_out(guild_id, uid)}
+    blocked = await blocked_participants(store, guild_id, participants)
     visible = tuple(
         fact
         for fact in facts

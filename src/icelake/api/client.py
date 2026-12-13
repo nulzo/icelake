@@ -611,11 +611,6 @@ class DiscordMemory:
     async def recall(self, query: RecallQuery) -> RecallResult:
         """Explicit retrieval; see :class:`RecallQuery` for the query model."""
         await self.ensure_started()
-        consent = ConsentPolicy(self._store)
-
-        async def _blocked(guild_id: str, user_id: str) -> bool:
-            return await consent.is_blocked(guild_id, user_id)
-
         if (
             query.audience is None
             and self.config.access.enabled
@@ -640,7 +635,6 @@ class DiscordMemory:
             config=self.config.retrieval,
             guard=self._guard,
             clock=self._clock,
-            is_subject_blocked=_blocked,
             stability_days=self.config.lifecycle.decay_stability_days,
             audience_gate=self._audience_gate,
             on_recalled=(

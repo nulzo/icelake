@@ -622,6 +622,17 @@ class FactsMixin:
         state = await self.consent_state(guild_id, user_id)
         return state.opted_out
 
+    async def opted_out_ids(self, guild_id: str, user_ids: tuple[str, ...]) -> frozenset[str]:
+        if not user_ids:
+            return frozenset()
+        marks = ",".join("?" for _ in user_ids)
+        rows = await self._db.query(
+            "SELECT user_id FROM dm_governance WHERE guild_id=? AND opted_out=1"
+            f" AND user_id IN ({marks})",
+            (guild_id, *user_ids),
+        )
+        return frozenset(row["user_id"] for row in rows)
+
     async def consent_state(self, guild_id: str, user_id: str) -> ConsentState:
         row = await self._db.query_one(
             "SELECT opted_out, generation FROM dm_governance WHERE guild_id=? AND user_id=?",

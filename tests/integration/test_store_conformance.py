@@ -430,6 +430,27 @@ class TestSummariesConsentGovernance:
         assert await store.delete_summary("g1", "u1") == 1
         assert await store.get_summary("g1", "u1") is None
 
+    async def test_batch_opt_out_is_scoped_and_current(self, store) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        from icelake.identity.guards import BotGuard, ConsentPolicy, SubjectGate
+
+        guard = BotGuard()
+        guard.register("bot")
+        gate = SubjectGate(guard, ConsentPolicy(store))
+        await store.set_opt_out("g1", "u511", True)
+        await store.set_opt_out("g2", "u512", True)
+        assert not await store.opted_out_ids("g1", ())
+        people = tuple(f"u{i}" for i in range(1100))
+        with patch.object(store, "opted_out_ids", AsyncMock(wraps=store.opted_out_ids)) as lookup:
+            allowed = await gate.allowed_ids("g1", (*people, *people, "bot"))
+            assert allowed == set(people) - {"u511"}
+            assert lookup.await_count == 3
+            assert max(len(call.args[1]) for call in lookup.await_args_list) <= 512
+        await store.set_opt_out("g1", "u511", False)
+        assert await gate.allowed_ids("g1", people) == set(people)
+        assert await gate.allowed_ids("g2", people) == set(people) - {"u512"}
+
     async def test_opt_out(self, store) -> None:
         assert not await store.get_opt_out("g1", "uz")
         await store.set_opt_out("g1", "uz", True)
