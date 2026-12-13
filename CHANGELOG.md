@@ -11,6 +11,17 @@ of `security`, `removed`, `deprecated`, `added`, `changed`, `fixed`.
 
 <!-- towncrier release notes start -->
 
+## [1.0.0-beta.2](https://github.com/nulzo/icelake/tree/v1.0.0-beta.2) - 2026-12-12
+
+### Added
+
+- Browse known accounts with `DiscordMemory.community_page`. It returns attributed highlights and a sample of evidence-backed relationships and shared topics for the destination. Custom stores must implement `member_fact_keys` and `get_entities`.
+
+### Fixed
+
+- Rank batched graph reads separately for each requested endpoint so a busy account cannot consume the entire result window. The MongoDB adapter uses the `$topN` accumulator. SQLite uses window functions.
+
+
 ## [1.0.0-beta.1](https://github.com/nulzo/icelake/tree/v1.0.0-beta.1) - 2026-12-12
 
 ### Added
