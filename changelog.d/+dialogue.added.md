@@ -1,1 +1,0 @@
-Remember short replies with their original context, show evidence and direction for indirect connections, and distinguish shared tastes from opposing views. Batched consent and entity reads reduce lookups in group conversations. Recall drops memories withdrawn during external ranking.

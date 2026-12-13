@@ -11,6 +11,14 @@ of `security`, `removed`, `deprecated`, `added`, `changed`, `fixed`.
 
 <!-- towncrier release notes start -->
 
+## [1.0.0-beta.1](https://github.com/nulzo/icelake/tree/v1.0.0-beta.1) - 2026-12-12
+
+### Added
+
+- Follow three human reply ancestors, track independent observations through edits and withdrawals, browse audience-checked member profiles, and find shared activities across configured topic spellings. SQLite advances to schema 7. Custom stores need the new support, paging and reverse lookup methods described in MEMORY-V1.md.
+- Remember short replies with their original context, show evidence and direction for indirect connections, and distinguish shared tastes from opposing views. Batched consent and entity reads reduce lookups in group conversations. Recall drops memories withdrawn during external ranking.
+
+
 ## [0.7.11](https://github.com/nulzo/icelake/tree/v0.7.11) - 2026-11-06
 
 ### Fixed

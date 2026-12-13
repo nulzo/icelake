@@ -1,1 +1,0 @@
-Follow three human reply ancestors, track independent observations through edits and withdrawals, browse audience-checked member profiles, and find shared activities across configured topic spellings. SQLite advances to schema 7. Custom stores need the new support, paging and reverse lookup methods described in MEMORY-V1.md.
