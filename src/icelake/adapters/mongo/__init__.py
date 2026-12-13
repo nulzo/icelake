@@ -243,7 +243,7 @@ class MongoStore(EvidenceStore):
         await self.db["dm_history"].create_index(
             [("fact_id", ASC), ("at", ASC)],
         )
-        await self.db["dm_entities"].create_index([("guild_id", ASC)])
+        await self.db["dm_entities"].create_index([("guild_id", ASC), ("slug", ASC)])
         await self.db["dm_entity_aliases"].create_index(
             [("guild_id", ASC), ("alias_norm", ASC)],
         )

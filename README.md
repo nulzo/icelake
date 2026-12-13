@@ -256,15 +256,21 @@ if page.next_cursor:
   eligible facts per account. If the budget runs out before any account can be
   returned, the method raises `StorageUnavailableError`. An authorization failure
   raises `MemoryAccessError`. A restricted room contributes no evidence.
-* The graph samples 32 incident edges per account, checks up to 1,024 evidence
-  IDs, and selects at most ten direct edges and five shared topics among accounts
-  on this page. Source and destination retain direction. A shared topic can
+* The graph samples up to 512 incident edges per account and 4,096 across a page.
+  Direct connections and possible overlaps get the evidence budget. The graph
+  checks up to 1,024 evidence IDs and selects at most ten direct edges and five
+  shared topics among accounts on this page. Source and destination retain
+  direction. A shared topic can
   include opposing views. Inspect each verb. A missing connection in this sample
   does not establish absence. Use the focused queries for specific pairs.
 * Before publishing, re-read selected facts with `visible_facts(..., strict=True)`
   for the same audience and check profile snapshots and edge `evidence_versions`.
   These receipts are request-local. The first evidence ID is a qualifying fact
   for the displayed connection. Verify every ID, including the remaining support.
+
+Use `TopicIntent.INTERESTED` for explicitly stated interest and `TopicIntent.WORKS_ON`
+for active project work with `graph.users_for_entity` or `graph.shared_n`.
+Contributing to a shared project alone does not establish collaboration.
 
 Custom stores must implement the two additional [storage methods](src/icelake/ports/store.py)
 `member_fact_keys` and `get_entities`. Internal candidate keys can refer to restricted

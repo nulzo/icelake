@@ -58,6 +58,8 @@ class TopicIntent(StrEnum):
     """Only explicit verbs can answer a specific question about a member."""
 
     ANY = "any"
+    INTERESTED = "interested"
+    WORKS_ON = "works_on"
     MAKES = "makes"
     PLAYS = "plays"
     USES = "uses"
@@ -77,7 +79,9 @@ class TopicIntent(StrEnum):
 
 
 _VERBS = {
-    TopicIntent.MAKES: {"makes", "builds", "creates", "produces", "crafts"},
+    TopicIntent.INTERESTED: {"interested_in", "is_interested_in", "has_interest_in"},
+    TopicIntent.WORKS_ON: {"works_on", "is_working_on", "contributes_to", "maintains"},
+    TopicIntent.MAKES: {"makes", "is_making", "builds", "creates", "produces", "crafts"},
     TopicIntent.PLAYS: {"plays", "regularly_plays"},
     TopicIntent.USES: {"uses", "works_with"},
     TopicIntent.OWNS: {"owns"},
@@ -113,3 +117,13 @@ _VERBS = {
         "stopped_using",
     },
 }
+
+
+# These additional verbs describe a topic without satisfying a narrower question
+# about current ownership, practice or enjoyment.
+_OVERVIEW_VERBS = frozenset().union(*_VERBS.values(), {"does_not_own", "prefers", "used"})
+
+
+def overview_verb(verb: str) -> bool:
+    """Keep the original action when showing overlaps, including negative statements."""
+    return verb in _OVERVIEW_VERBS

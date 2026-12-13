@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from icelake import DiscordMemory
+from icelake import DiscordMemory, TopicIntent
 from icelake.errors import StorageUnavailableError
 from icelake.models.facts import (
     Attribution,
@@ -210,3 +210,59 @@ async def test_busy_neighbor_cannot_consume_the_entire_batch(store: MemoryStore)
         ("another", "music"),
         ("quiet", "chess"),
     ]
+
+
+async def test_low_ranked_direct_and_shared_evidence_survive_busy_histories(
+    client: DiscordMemory, store: MemoryStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await store.insert_fact(fact("a", "a").with_updates(related_user_ids=("b",)))
+    await store.insert_fact(fact("b", "b"))
+    await store.insert_fact(fact("c", "c"))
+    await store.upsert_entity("g", "bridge", "Bridge", EntityKind.CONCEPT)
+    for i in range(260):
+        await store.upsert_relation(
+            RelationEdge(
+                guild_id="g",
+                src_type=NodeType.USER,
+                src_id="a",
+                dst_type=NodeType.ENTITY,
+                dst_id=f"solo-{i}",
+                verb="uses",
+                weight=9,
+                evidence_fact_ids=(f"old-{i}",),
+            )
+        )
+    await store.upsert_relation(
+        RelationEdge(
+            guild_id="g",
+            src_type=NodeType.USER,
+            src_id="a",
+            dst_type=NodeType.USER,
+            dst_id="b",
+            verb="collaborates_with",
+            evidence_fact_ids=("a",),
+        )
+    )
+    await connect(store, "a", "bridge", "works_on", "a")
+    await connect(store, "b", "bridge", "is_interested_in", "b")
+    await connect(store, "c", "bridge", "discusses", "c")
+    await store.upsert_entity("g", "solo-1", "Solo", EntityKind.CONCEPT)
+    read = AsyncMock(wraps=store.get_facts)
+    monkeypatch.setattr(store, "get_facts", read)
+    page = await client.community_page("g", audience=ROOM)
+    assert {(e.src_id, e.verb, e.dst_id) for e in page.connections} == {
+        ("a", "collaborates_with", "b"),
+        ("a", "works_on", "bridge"),
+        ("b", "is_interested_in", "bridge"),
+        ("c", "discusses", "bridge"),
+    }
+    assert {fid for call in read.await_args_list for fid in call.args[1]} == {"a", "b", "c"}
+    graph = client.graph.for_audience(ROOM)
+    for intent, user in (
+        (TopicIntent.WORKS_ON, "a"),
+        (TopicIntent.INTERESTED, "b"),
+        (TopicIntent.DISCUSSES, "c"),
+    ):
+        matches = await graph.users_for_entity("g", "bridge", intent=intent)
+        assert [edge.src_id for edge in matches.relations] == [user]
+    assert not (await graph.users_for_entity("g", "bridge", intent=TopicIntent.ENJOYS)).relations

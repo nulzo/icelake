@@ -61,6 +61,7 @@ from icelake.errors import (
     WorkerNotRunningError,
 )
 from icelake.graph.community import CommunityPage
+from icelake.graph.topics import TopicIntent
 from icelake.models import (
     CHANNELS_ALL,
     CHANNELS_DEFAULT,
@@ -265,6 +266,7 @@ __all__ = [
     "StorageUnavailableError",
     "StructuredOutputError",
     "SubjectNotAllowedError",
+    "TopicIntent",
     "UserMemoryCommand",
     "VisibilityResult",
     "WorkerNotRunningError",

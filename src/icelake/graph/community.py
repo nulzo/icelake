@@ -10,7 +10,7 @@ from itertools import batched
 from icelake.errors import StorageUnavailableError
 from icelake.governance import fact_participants
 from icelake.graph.collapse import collapse_edges
-from icelake.graph.topics import TopicCatalog, TopicIntent
+from icelake.graph.topics import TopicCatalog, overview_verb
 from icelake.models.common import FrozenModel
 from icelake.models.facts import AttributionType, FactCategory, FactRecord, FactScope, SourceRole
 from icelake.models.graph import EntityKind, NodeType, RelationEdge
@@ -123,8 +123,12 @@ class CommunityReader:
         )
 
     async def _connections(self, members: tuple[str, ...]) -> Edges:
+        # A narrow neighbor view can be dominated by unavailable evidence and
+        # one-person topics. Intersect before spending the separate proof budget.
         raw = await self.store.incident_edges_many(
-            self.guild_id, tuple((NodeType.USER, uid) for uid in members), limit_per_node=32
+            self.guild_id,
+            tuple((NodeType.USER, uid) for uid in members),
+            limit_per_node=min(512, 4096 // len(members)),
         )
         slugs = tuple(
             dict.fromkeys(
@@ -134,32 +138,43 @@ class CommunityReader:
                 if kind is NodeType.ENTITY
             )
         )
-        entities = await self.store.get_entities(self.guild_id, slugs)
-        linked = {e.slug: e.linked_user_id for e in entities if e.linked_user_id}
-        topics = {
-            e.slug for e in entities if e.kind is not EntityKind.PERSON and not e.linked_user_id
-        }
-        candidates = tuple(
-            e
-            for e in collapse_edges(raw, linked)
-            if e.src_type is NodeType.USER
-            and e.src_id in members
-            and e.evidence_fact_ids
-            and e.verb.strip()
-            and (
-                (e.dst_type is NodeType.USER and e.dst_id in members and e.src_id != e.dst_id)
-                or (
-                    e.dst_type is NodeType.ENTITY
-                    and e.dst_id in topics
-                    and any(i.accepts(e.verb) for i in TopicIntent if i is not TopicIntent.ANY)
-                )
-            )
-        )
+        linked: dict[str, str] = {}
+        topics: set[str] = set()
+        for batch in batched(slugs, 512):
+            for entity in await self.store.get_entities(self.guild_id, batch):
+                if entity.linked_user_id:
+                    linked[entity.slug] = entity.linked_user_id
+                elif entity.kind is not EntityKind.PERSON:
+                    topics.add(entity.slug)
+        candidates = _candidates(collapse_edges(raw, linked), members, topics, self.topics)
         ids = tuple(dict.fromkeys(fid for e in candidates for fid in e.evidence_fact_ids))
         proof: dict[str, FactRecord] = {}
-        for batch in batched(ids[:1024], _WINDOW):
-            proof.update((f.id, f) for f in await self.read(batch) if f.citations)
-        return _select(candidates, proof, self.topics)
+        for chunk in batched(ids[:1024], _WINDOW):
+            proof.update((f.id, f) for f in await self.read(chunk) if f.citations)
+        return _select(candidates, proof)
+
+
+def _candidates(
+    edges: Edges, members: tuple[str, ...], topics: set[str], catalog: TopicCatalog
+) -> Edges:
+    """Reserve proof reads for pairs, then topics touching at least two distinct accounts."""
+    candidates = []
+    groups: dict[str, list[RelationEdge]] = defaultdict(list)
+    for edge in edges:
+        if edge.src_type is not NodeType.USER or edge.src_id not in members:
+            continue
+        if not edge.evidence_fact_ids or not edge.verb.strip():
+            continue
+        if edge.dst_type is NodeType.USER:
+            if edge.dst_id in members and edge.src_id != edge.dst_id:
+                candidates.append(edge)
+        elif edge.dst_id in topics and overview_verb(edge.verb):
+            slug = catalog.canonical(edge.dst_id)
+            groups[slug].append(edge.model_copy(update={"dst_id": slug}))
+    for group in groups.values():
+        if len({e.src_id for e in group}) > 1:
+            candidates.extend(group)
+    return tuple(candidates)
 
 
 def _supported(edge: RelationEdge, proof: dict[str, FactRecord]) -> RelationEdge | None:
@@ -183,7 +198,7 @@ def _supported(edge: RelationEdge, proof: dict[str, FactRecord]) -> RelationEdge
     )
 
 
-def _select(edges: Edges, proof: dict[str, FactRecord], topics: TopicCatalog) -> Edges:
+def _select(edges: Edges, proof: dict[str, FactRecord]) -> Edges:
     """Keep direction and each person's verb. A shared topic need not mean agreement."""
     pairs: dict[frozenset[str], RelationEdge] = {}
     extra: list[RelationEdge] = []
@@ -199,8 +214,7 @@ def _select(edges: Edges, proof: dict[str, FactRecord], topics: TopicCatalog) ->
             else:
                 pairs[key] = edge
         else:
-            slug = topics.canonical(e.dst_id)
-            groups[slug].setdefault(e.src_id, edge.model_copy(update={"dst_id": slug}))
+            groups[e.dst_id].setdefault(e.src_id, edge)
     shared = [group for group in groups.values() if len(group) > 1]
     shared.sort(key=lambda group: (-len(group), -min(e.weight for e in group.values())))
     direct = (*pairs.values(), *extra)

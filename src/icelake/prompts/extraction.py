@@ -23,6 +23,9 @@ RULES:
   For shared activities, use a consistent specific concept (e.g. "making
   juice from scratch") and the correct verb for each person. Distinguish
   drinking juice from making it. Never infer friendship from a shared topic.
+- Use interested_in for expressed curiosity and works_on for an active project.
+  Interest alone does not establish participation or enjoyment. Use
+  collaborates_with between two people only for explicit joint work.
 - Use an atomic verb per relation. Use makes, plays, uses, owns, enjoys,
   dislikes, discusses, plans_to_buy, used_to_make, or stopped_using when
   directly supported. Never turn "thinking about buying" into ownership,
