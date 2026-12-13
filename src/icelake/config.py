@@ -316,6 +316,8 @@ class RetrievalConfig(FrozenModel):
     rerank_pool_size: int = Field(default=100, ge=10)
     candidate_cap: int = Field(default=500, ge=50)
     default_token_budget: int = Field(default=2400, ge=64)
+    #: Gate automatic member and server context on topical matches. Explicit reads are separate.
+    prompt_requires_relevance: bool = False
     #: Final materialization caps for the hot path (``prompt_context``):
     #: total facts returned, and per-subject. ``recall_limit`` stays the
     #: per-channel over-fetch; these decide what survives the merge.

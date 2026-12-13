@@ -84,6 +84,10 @@ class RecallService:
             return RecallResult(warnings=(RecallWarning.SUBJECT_UNRESOLVED,))
         selected = query.channels if query.channels else CHANNELS_DEFAULT
         subject_ids: tuple[str, ...] | None = tuple(query.subject_ids) or None
+        # A strength-only candidate cannot pass the relevance gate. Avoid fetching it
+        # or letting it displace a topical match from the fusion pool.
+        if query.require_relevance:
+            selected = selected - {ChannelName.BASELINE}
         server_only = query.scope is Scope.SERVER
         if query.scope is Scope.GUILD:
             subject_ids = None  # guild-wide union: no subject restriction

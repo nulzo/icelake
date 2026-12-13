@@ -1,0 +1,1 @@
+Opt in to topical chat context with `retrieval.prompt_requires_relevance`. Keep conversational names while excluding unrelated strength-only and link-only memories from both personal and server context.

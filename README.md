@@ -839,6 +839,12 @@ Requests are timeout-bounded and API failures deny access. Retrieval reports
 exists. This uses discord.py's
 [channel permission calculation](https://discordpy.readthedocs.io/en/stable/api.html#discord.abc.GuildChannel.permissions_for).
 
+For automatic chat context, set `retrieval.prompt_requires_relevance` to
+`true` and use the current human message as the query. Both personal and
+community facts must match by keyword, entity or semantic similarity.
+Conversational names remain available. An explicit profile or community lookup
+can still browse the full accessible history. The default is `false`.
+
 ```python
 context = await memory.prompt_context(
     guild_id=guild_id,

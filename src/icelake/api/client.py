@@ -695,6 +695,10 @@ class DiscordMemory:
         ``entity_hint`` centers the recall on one thing ("golf"): its facts
         rank first and graph-hop expands from the entity node, so answers
         about who cares about the thing arrive with the context.
+
+        With ``retrieval.prompt_requires_relevance``, automatic recall requires a
+        lexical, semantic or entity match. Conversational names remain available
+        even on turns without a topic. Explicit recall and profile reads are unchanged.
         """
         await self.ensure_started()
         if audience is None and self.config.access.enabled and self.config.access.require_audience:
@@ -718,6 +722,14 @@ class DiscordMemory:
             token_budget_tokens=min(400, budget),
         )
         warnings.extend(name_context.warnings)
+        topical = self.config.retrieval.prompt_requires_relevance
+        if topical and not ((text or "").strip() or (entity_hint or "").strip()):
+            return name_context.model_copy(
+                update={
+                    "resolutions": tuple(resolutions),
+                    "warnings": tuple(dict.fromkeys(warnings)),
+                }
+            )
         pairs = discovery_pairs(
             asker_id,
             tuple(canonical[uid] for uid in mentioned_ids if uid in canonical),
@@ -734,6 +746,7 @@ class DiscordMemory:
                     scope=Scope.SUBJECTS,
                     pair_ids=pairs,
                     entity_hint=entity_hint,
+                    require_relevance=topical,
                     top_k=self.config.retrieval.top_k,
                     max_per_subject=self.config.retrieval.max_per_subject,
                     # Related users make this a relationship-shaped question: hop
@@ -750,6 +763,7 @@ class DiscordMemory:
                 audience=audience,
                 text=text,
                 scope=Scope.SERVER,
+                require_relevance=topical,
                 top_k=_SERVER_BLOCK_FACTS,
                 max_per_subject=_SERVER_BLOCK_FACTS,
                 # The same query already failed in this turn. Keep local server
@@ -764,6 +778,13 @@ class DiscordMemory:
             )
         )
         warnings.extend((*result.warnings, *server_result.warnings))
+        if topical and not result.facts and not server_result.facts:
+            return name_context.model_copy(
+                update={
+                    "resolutions": tuple(resolutions),
+                    "warnings": tuple(dict.fromkeys(warnings)),
+                }
+            )
 
         sections: dict[str, tuple[ScoredFact, ...]] = {}
         summaries: dict[str, str | None] = {}
