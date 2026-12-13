@@ -34,11 +34,11 @@ from icelake.identity.aliases import (
 )
 from icelake.identity.guards import SubjectGate
 from icelake.ingest.context_builder import build_extraction_context
-from icelake.ingest.dialogue import Dialogue, reply_parents
+from icelake.ingest.dialogue import Dialogue, reply_chains
 from icelake.ingest.executor import CommitSummary, FactCommitter
 from icelake.ingest.extraction import ExtractionResult, FactExtractor
 from icelake.ingest.gates import batch_worth_extracting, normalize_text
-from icelake.ingest.reconcile import Reconciler
+from icelake.ingest.reconcile import Reconciler, same_claimant
 from icelake.ingest.retries import RetryState, after_failure, read_retry, save_retry
 from icelake.ingest.roster import Roster
 from icelake.models.admin import BudgetStep
@@ -52,6 +52,7 @@ from icelake.ports.queue import BatchKey, IngestQueue, StoredMessage
 from icelake.ports.store import MemoryStore
 from icelake.ports.vectors import VectorIndex
 from icelake.recovery import recover_projections
+from icelake.support import DISPLAY_REFS, same_context
 
 if TYPE_CHECKING:
     from icelake.api.events import EventBus
@@ -521,7 +522,7 @@ class IngestPipeline:
 
         # In-batch candidate dedup: identical/near-identical proposals within
         # one response collapse into the first occurrence.
-        seen_norms: set[tuple[str | None, str]] = set()
+        seen_norms: set[tuple[str | None, str | None, str]] = set()
         candidates = []
         for vetted in result.vetted:
             if not dialogue.grounded(vetted.proposal, roster):
@@ -542,7 +543,7 @@ class IngestPipeline:
             bound = vetted.proposal.model_copy(
                 update={"text": roster.bind_names(vetted.proposal.text)},
             )
-            key_tuple = (vetted.subject_id, normalize_text(bound.text))
+            key_tuple = (vetted.subject_id, vetted.speaker_id, normalize_text(bound.text))
             if key_tuple in seen_norms:
                 logger.debug(
                     "in-batch duplicate dropped guild=%s subject=%s text=%r",
@@ -631,8 +632,8 @@ class IngestPipeline:
     async def _eligible_dialogue(self, messages: tuple[StoredMessage, ...]) -> Dialogue:
         """Withhold a revoked turn and its replies without dropping independent turns."""
         guild_id = messages[0].guild_id
-        parents = await reply_parents(messages, self._store, self._queue)
-        participants = self._governance_snapshot((*messages, *parents.values()))
+        parents = await reply_chains(messages, self._store, self._queue)
+        participants = self._governance_snapshot((*messages, *Dialogue(messages, parents).context))
         human_ids = self._subject_gate.exclude_bots(participants)
         allowed = await self._subject_gate.allowed_ids(guild_id, human_ids)
         denied = set(human_ids) - allowed
@@ -647,7 +648,7 @@ class IngestPipeline:
         kept = tuple(
             m
             for m in messages
-            if eligible(m) and (m.message_id not in parents or eligible(parents[m.message_id]))
+            if eligible(m) and all(eligible(p) for p in parents.get(m.message_id, ()))
         )
         return Dialogue(
             kept, {m.message_id: parents[m.message_id] for m in kept if m.message_id in parents}
@@ -735,6 +736,7 @@ class IngestPipeline:
             embeddings_by_text=embeddings_by_text,
             source_channel=source_refs[0].channel_id if source_refs else None,
             source_refs=source_refs,
+            citations=dialogue.citations,
         )
         # Budget degradation never invents a reconciliation judgment.
         decisions_map: dict[int, tuple[ReconcileDecision, ...]] = {}
@@ -803,15 +805,17 @@ class IngestPipeline:
                 current_record = await self._store.get_fact(guild_id, planned_record.id)
                 if current_record is None or current_record.version != planned_record.version:
                     raise RuntimeError("reconciliation plan changed; retry from current memory")
-            for proposal, subject, _speaker in plan.direct_adds:
+            for proposal, subject, speaker in plan.direct_adds:
                 duplicate = await self._store.find_duplicate(
                     guild_id, subject, normalize_text(proposal.text)
                 )
-                if duplicate is not None and duplicate.is_active:
-                    from icelake.permissions import source_channels
-
-                    if not source_refs or source_channels(duplicate) == {source_refs[0].channel_id}:
-                        raise RuntimeError("concurrent duplicate; rebuild reconciliation plan")
+                if (
+                    duplicate is not None
+                    and duplicate.is_valid_at(self._clock.now())
+                    and same_claimant(duplicate, speaker)
+                    and same_context(duplicate, dialogue.citations(proposal))
+                ):
+                    raise RuntimeError("concurrent duplicate; rebuild reconciliation plan")
             for record, proposal, _subject_id, _speaker_id in plan.reinforces:
                 # Deterministic reinforce: exact/near-duplicate — no LLM judgment needed.
                 await self._committer.commit_reinforce(
@@ -849,10 +853,15 @@ class IngestPipeline:
                             None,
                         )
                         if target is not None:
+                            # A semantic match alone cannot independently prove all
+                            # older details. Keep the old proof, bounded as one set.
+                            refs = dialogue.citations(collision.candidate)
+                            joint = tuple(dict.fromkeys((*target.citations, *refs)))
+                            if not same_context(target, refs) or len(joint) > DISPLAY_REFS:
+                                add_candidate = True
+                                break
                             await self._committer.commit_reinforce(
-                                target,
-                                collision.candidate,
-                                source_refs=dialogue.citations(collision.candidate),
+                                target, collision.candidate, source_refs=joint
                             )
                             summary.reinforces += 1
                             resolved = True

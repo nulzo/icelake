@@ -49,6 +49,7 @@ from icelake.ports.llm import Embedder
 from icelake.ports.store import MemoryStore
 from icelake.ports.vectors import VectorIndex
 from icelake.recovery import recover_projections
+from icelake.support import same_context
 
 if TYPE_CHECKING:
     from icelake.api.events import EventBus
@@ -256,9 +257,12 @@ class FactsApi:
         now = self._clock.now()
         if duplicate and set(duplicate.related_user_ids) != set(related_user_ids):
             duplicate = None
-        if duplicate is not None and {ref.channel_id for ref in duplicate.citations} != {
-            ref.channel_id for ref in source_refs
-        }:
+        if duplicate is not None and (
+            not same_context(duplicate, source_refs)
+            or duplicate.attribution.speaker_id
+            != (speaker_id if speaker_id != subject_id else None)
+            or duplicate.attribution.actor_id != actor_id
+        ):
             duplicate = None
         if duplicate is not None:
             from icelake.governance import fact_participants
@@ -276,6 +280,7 @@ class FactsApi:
                 tier=duplicate.tier,
                 confidence=max(duplicate.confidence, confidence),
                 extra_citations=source_refs,
+                observation_confidence=confidence,
             )
             assert updated is not None
             await self._store.enqueue_projection(

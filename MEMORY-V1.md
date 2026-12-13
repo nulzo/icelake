@@ -6,15 +6,38 @@ Icelake starts at `58f6370` (0.7.11). Omni starts at `19f5586`. The matching `ME
 
 Use the [140 behavioral scenarios](evals/SCENARIOS.md) to implement and test the plan. The [combined replay](evals/SCENARIOS.md#one-server-over-a-year) follows the same people across projects, and the [starter fixtures](evals/memory-v1-retrieval.jsonl) cover a smaller retrieval-only subset.
 
-## What the first implementation covers
+## What the branch implements
 
-* A retained reply can use its immediate human parent from the same server, room and thread. The parent supplies up to 800 characters of context. The numbered reply owns the extraction receipt. Both source revisions support the claim, so deleting or changing either can invalidate it. Older queued messages have no reconstructed parents. SQLite opens with an additive migration to schema 6.
+* A retained reply can follow three explicit human ancestors in the same server, room and thread. The nearest turn supplies up to 800 characters, the next 300 and the oldest 200. The model sees them in chronological order. Only the numbered reply owns an extraction receipt. Every retained ancestor is a dependency. Older queued messages have no reconstructed parents.
 * Person and relation tokens must be grounded in the cited turns. Direct API writes also register the people at both ends of a relation for withdrawal and consent. Context from a revoked participant is excluded before extraction. An independent statement in the same batch can still be learned.
 * Member recall narrows unrelated entity hits before model reranking. Entity matching batches the normalized phrases and the link reads. Graph traversal follows either endpoint, keeps the original direction and exposes evidence for every step. Similarity compares stance on each topic and preserves the verb for neutral activity.
 * Recall checks opt-outs in batches of at most 512 unique participants. It checks the current records and participants again after external reranking, even when the provider fails and retrieval falls back to local scores. Exports use the same bounded permission check. These reads carry no decisions into future turns.
-* Custom storage adapters need `IngestQueue.messages_by_ids`, `MemoryStore.resolve_entity_aliases` and `MemoryStore.opted_out_ids`. The in-memory, SQLite and MongoDB adapters implement both. See [dialogue and graph regressions](tests/integration/test_dialogue_memory.py) and the matching Omni branch for a thread-to-portrait replay.
+* [Independent support](src/icelake/support.py) keeps the revisions of one observation together. A question and “yes” depend on both messages. Repeating the same assertion independently can keep it true when an earlier observation goes away. Replaying a source set adds no weight. The bounded citation view keeps complete sets, ordinarily up to eight messages. Additional sets stay indexed for withdrawal. Distinct rooms or participant sets cannot silently share a proof. A model judgment of equivalent meaning still depends on the earlier wording's evidence.
+* [Topic discovery](src/icelake/graph/discovery.py) pages in either direction over an indexed relation key. It checks an entire group's intersection and ranks each topic by its weakest member's best edge. A lookup can visit up to 20,000 edges before reporting an incomplete search. Direct relationships use indexed endpoint pairs, including linked identities, in both directions. The limit is 64 identity combinations per pair. Public results carry fact versions for final verification.
+* [Topic filters](src/icelake/graph/topics.py) distinguish practice, enjoyment, ownership, discussion, plans, former activity and first-hand experience. Exact aliases apply on reads. For example, set `retrieval.topics.groups` to `[["NixOS", "Nix OS"]]`. The first term supplies the canonical key. Removing a group restores separate results. Library defaults are empty. Configured equivalences apply to every server using that configuration.
+* [Recurring discussion](src/icelake/graph/episodes.py) requires three sessions on at least two UTC dates in the trailing 90 days. A gap of at least 30 minutes starts another session. Only dated primary messages by the member on eligible discussion relations qualify. Activity, enjoyment and availability each need separate evidence. This conservative count can miss older episodes outside the current citation and graph views, or contributions that produced no typed relation.
+* `DiscordMemory.profile_page` pages through a single member's history in descending creation-ID order. Its cursor is the last returned fact ID, so edits, reinforcement or deletion of that row do not move the boundary. A call examines at most 16 pages of 128 candidates. If no eligible item is found before that budget runs out it reports an incomplete search. For imported IDs the order is lexical and may differ from message time.
 
-The remaining sections describe the target. Longer episode reconstruction, automatic project timelines, calibrated relevance and production load targets still require separate validation.
+### Storage and rollout for this increment
+
+SQLite applies additive schema 7. MongoDB creates `dm_supports`, forward and reverse lookup indexes and a member profile index. Support rows are created on a second observation. Existing flat citations are treated as one indivisible observation because legacy boundaries are unknown. No message replay is necessary for aliases, profile paging or graph lookup. There is no automatic backfill of activity verbs or missing historical sources.
+
+Stop older writers before enabling the new library. Take and test a native snapshot of the whole deployment first. Logical guild exports contain the visible citations and omit the separate support ledger. For rollback restore the coordinated pre-upgrade snapshot before restarting the previous writers. Do not open a v7 SQLite file with a v6 writer.
+
+Custom storage implementations need the [support contract](src/icelake/support.py), reverse lookup in `facts_for_source`, indexed `topic_page` and `list_facts(newest_first=...)`, along with the previous batched source, consent and alias reads. Purge and transaction rollback include the support ledger. See [store regressions](tests/integration/test_support_and_discovery.py), [thread tests](tests/integration/test_dialogue_memory.py) and the matching Omni branch.
+
+### Local graph check on 12 December
+
+A disposable, single-node MongoDB replica on the development machine held 20,000 active facts, 20,000 historical facts and 20,000 active relations. Each of 200 members used five common topics and 95 individual topics. Every fact had a synthetic citation. Both reads checked the same room's audience. Each series used four warmups and 1,000 sequential timed requests with results checked on every request.
+
+| Graph operation | Median | p95 | p99 |
+|---|---:|---:|---:|
+| Find ten members who use a topic shared by all 200 | 11.42 ms | 14.15 ms | 23.40 ms |
+| Find the five common activities of five rotating members | 12.03 ms | 14.60 ms | 20.50 ms |
+
+This measures the local graph API with warm indexes, a uniform dataset and one caller. No provider calls, chat formatting or Pi measurements are included. Concurrent load, heavily skewed hubs and production histories remain rollout checks.
+
+The remaining sections describe the target. Automatic project timelines, calibrated callbacks, deeper episode reconstruction, historical replay and production load targets still need separate validation.
 
 ## The experience to build
 

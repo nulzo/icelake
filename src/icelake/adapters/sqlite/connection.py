@@ -13,7 +13,7 @@ from typing import Any
 from icelake.concurrency import TaskLock as _TaskLock
 from icelake.errors import StorageUnavailableError
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS dm_projection_jobs (
@@ -76,7 +76,7 @@ CREATE TABLE IF NOT EXISTS dm_facts (
     expires_at TEXT,
     version INTEGER NOT NULL DEFAULT 1
 );
-CREATE INDEX IF NOT EXISTS ix_dm_facts_subject ON dm_facts (guild_id, subject_id);
+CREATE INDEX IF NOT EXISTS ix_dm_facts_profile ON dm_facts (guild_id, subject_id, id);
 CREATE INDEX IF NOT EXISTS ix_dm_facts_norm
     ON dm_facts (guild_id, subject_id, text_normalized);
 CREATE INDEX IF NOT EXISTS ix_dm_facts_strength ON dm_facts (guild_id, strength DESC);
@@ -87,6 +87,23 @@ CREATE TABLE IF NOT EXISTS dm_llm_cache (
     model TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS dm_supports (
+    seq INTEGER PRIMARY KEY,
+    guild_id TEXT NOT NULL,
+    fact_id TEXT NOT NULL REFERENCES dm_facts(id) ON DELETE CASCADE,
+    key TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    UNIQUE(guild_id,fact_id,key)
+);
+CREATE INDEX IF NOT EXISTS ix_support_fact ON dm_supports(guild_id,fact_id,observed_at,key);
+CREATE TABLE IF NOT EXISTS dm_support_sources (
+    guild_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    support_seq INTEGER NOT NULL REFERENCES dm_supports(seq) ON DELETE CASCADE,
+    PRIMARY KEY(guild_id,message_id,support_seq)
+);
+CREATE INDEX IF NOT EXISTS ix_support_seq ON dm_support_sources(support_seq);
 CREATE TABLE IF NOT EXISTS dm_history (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     guild_id TEXT NOT NULL,
@@ -137,6 +154,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_dm_relations_active
     ON dm_relations (guild_id, src_type, src_id, dst_type, dst_id, verb)
     WHERE valid_until IS NULL;
 CREATE INDEX IF NOT EXISTS ix_dm_relations_dst ON dm_relations (guild_id, dst_type, dst_id);
+CREATE INDEX IF NOT EXISTS ix_dm_topic_reverse
+    ON dm_relations (guild_id, dst_type, dst_id, src_type, src_id, verb)
+    WHERE valid_until IS NULL;
 CREATE TABLE IF NOT EXISTS dm_entities (
     guild_id TEXT NOT NULL,
     slug TEXT NOT NULL,

@@ -18,7 +18,6 @@ from icelake.models.facts import (
     FactRecord,
     MemoryTier,
     ProfileSummary,
-    SourceRef,
 )
 from icelake.models.graph import (
     EdgeKind,
@@ -31,6 +30,7 @@ from icelake.models.graph import (
 )
 from icelake.models.identity import AliasRecord, AliasSource
 from icelake.models.recovery import ProjectionJob
+from icelake.support import EvidenceStore
 
 NodeRef = tuple[NodeType, str]
 
@@ -38,7 +38,7 @@ __all__ = ["MemoryStore", "NodeRef"]
 
 
 @runtime_checkable
-class MemoryStore(Protocol):
+class MemoryStore(EvidenceStore, Protocol):
     """Durable state: facts, identity, graph, derived summaries, governance flags.
 
     All methods are async; implementations must never block the event loop. Facts are
@@ -124,21 +124,6 @@ class MemoryStore(Protocol):
     ) -> FactRecord | None:
         """Exact-normalized duplicate among active facts for the same anchor."""
 
-    async def reinforce_fact(
-        self,
-        guild_id: str,
-        fact_id: str,
-        *,
-        occurrences_delta: int,
-        strength: float,
-        last_reinforced_at: datetime,
-        expires_at: datetime | None,
-        tier: MemoryTier,
-        confidence: float,
-        extra_citations: tuple[SourceRef, ...] = (),
-    ) -> FactRecord | None:
-        """Merge a reinforcement observation into an existing fact."""
-
     async def transition_fact(
         self,
         guild_id: str,
@@ -183,6 +168,7 @@ class MemoryStore(Protocol):
         active_only: bool = True,
         limit: int = 50,
         cursor: str | None = None,
+        newest_first: bool = False,
     ) -> Page[FactRecord]:
         """List facts for one subject (or server facts when ``subject_id=None``)."""
 
@@ -270,6 +256,18 @@ class MemoryStore(Protocol):
         src: NodeRef,
         dst: NodeRef,
     ) -> tuple[RelationEdge, ...]: ...
+
+    async def topic_page(
+        self,
+        guild_id: str,
+        anchor: NodeRef,
+        *,
+        incoming: bool,
+        after: tuple[str, str, str] | None,
+        limit: int,
+    ) -> tuple[RelationEdge, ...]:
+        """Seek active topic relations by opposite endpoint type, ID and verb."""
+        ...
 
     async def incident_edges(
         self,

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from icelake.config import ExtractionConfig
@@ -30,6 +31,7 @@ from icelake.ports.store import MemoryStore
 from icelake.ports.vectors import VectorIndex
 from icelake.prompts import extraction as prompts
 from icelake.structured import complete_structured
+from icelake.support import same_context
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +81,13 @@ class ReconcilePlan:
     collisions: list[Collision] = field(default_factory=list)
 
 
+def same_claimant(record: FactRecord, speaker_id: str | None) -> bool:
+    """Reports by different speakers may not confirm or replace each other."""
+    return record.attribution.speaker_id == (
+        speaker_id if record.subject_id and speaker_id != record.subject_id else None
+    )
+
+
 class Reconciler:
     """Detects collisions and resolves them against existing memories.
 
@@ -113,6 +122,7 @@ class Reconciler:
         embeddings_by_text: dict[str, tuple[float, ...]],
         source_channel: str | None = None,
         source_refs: tuple[SourceRef, ...] = (),
+        citations: Callable[[ProposedFact], tuple[SourceRef, ...]] | None = None,
     ) -> ReconcilePlan:
         """Partition candidates into reinforces, direct adds, and LLM collisions.
 
@@ -120,11 +130,11 @@ class Reconciler:
         similarity proposes neighbors; it cannot prove equivalent meaning.
         """
         plan = ReconcilePlan()
-        kept: set[tuple[str | None, str]] = set()
+        kept: set[tuple[str | None, str | None, str]] = set()
         for candidate, cand_subject, cand_speaker in candidates:
             normalized = normalize_text(candidate.text)
             vector = embeddings_by_text.get(normalized)
-            identity = (cand_subject, normalized)
+            identity = (cand_subject, cand_speaker, normalized)
             if identity in kept:
                 continue
             kept.add(identity)
@@ -135,6 +145,8 @@ class Reconciler:
             )
             if (
                 duplicate is not None
+                and same_claimant(duplicate, cand_speaker)
+                and (citations is None or same_context(duplicate, citations(candidate)))
                 and (source_channel is None or source_channels(duplicate) == {source_channel})
                 and duplicate.is_valid_at(self._clock.now())
                 and await self._gate.allows_fact(duplicate)
@@ -173,7 +185,8 @@ class Reconciler:
             neighbors = tuple(
                 (record, score)
                 for record, score in neighbors
-                if {item.statement.aspect for item in name_evidence(record)} == aspects
+                if same_claimant(record, cand_speaker)
+                and {item.statement.aspect for item in name_evidence(record)} == aspects
             )
             if not neighbors:
                 plan.direct_adds.append((candidate, cand_subject, cand_speaker))

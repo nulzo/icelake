@@ -10,6 +10,7 @@ import pytest
 from icelake import DiscordMemory
 from icelake.adapters.sqlite.backup import restore_backup
 from icelake.adapters.sqlite.store import SqliteStore
+from icelake.models.facts import SourceRef
 from icelake.models.recovery import ProjectionJob
 from icelake.ports.queue import BatchKey, MessageStatus, StoredMessage
 from tests.conftest import make_config
@@ -19,7 +20,15 @@ async def test_sqlite_operational_restore_preserves_full_state_and_releases_clai
     source = SqliteStore(f"sqlite:///{tmp_path / 'source.sqlite'}")
     memory = DiscordMemory(make_config(), store=source)
     async with memory:
-        fact = await memory.facts.remember(guild_id="g", subject_id="u", text="likes coffee")
+        for mid in ("original", "repeat"):
+            fact = await memory.facts.remember(
+                guild_id="g",
+                subject_id="u",
+                text="likes coffee",
+                source_refs=(
+                    SourceRef(message_id=mid, channel_id="c", guild_id="g", author_id="u"),
+                ),
+            )
         await memory.identity.register_alias("g", "u", "Alice")
         await memory.admin.set_opt_out("g", "blocked", True)
         await source.bump_governance_generation("g", "erased")
@@ -59,6 +68,7 @@ async def test_sqlite_operational_restore_preserves_full_state_and_releases_clai
     await target.setup()
     try:
         assert (await target.get_fact("g", fact.id)).text == fact.text
+        assert len(await target.supports("g", fact.id, limit=5)) == 2
         assert await target.nodes_for_fact("g", fact.id) == before
         assert await target.get_opt_out("g", "blocked")
         assert (await target.consent_state("g", "erased")).generation == 1

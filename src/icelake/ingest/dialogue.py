@@ -12,11 +12,11 @@ from icelake.models.operations import ProposedFact
 from icelake.ports.queue import IngestQueue, StoredMessage
 from icelake.ports.store import MemoryStore
 
-_PARENT_CHARS = 800
+_CONTEXT_CHARS = (800, 300, 200)  # nearest first, at most 1,300 characters per focal turn
 _MENTION = re.compile(r"<@!?(\d+)>")
 
 
-async def reply_parents(
+async def _direct_parents(
     messages: tuple[StoredMessage, ...], store: MemoryStore, queue: IngestQueue
 ) -> dict[str, StoredMessage]:
     """Load at most one retained same-conversation parent per focal message."""
@@ -47,6 +47,45 @@ async def reply_parents(
     }
 
 
+type Chains = dict[str, tuple[StoredMessage, ...]]
+
+
+async def reply_chains(
+    messages: tuple[StoredMessage, ...], store: MemoryStore, queue: IngestQueue
+) -> Chains:
+    """Walk explicit replies in batches. Never infer context from nearby conversation."""
+    frontier = messages
+    parents: dict[str, StoredMessage] = {}
+    for _ in _CONTEXT_CHARS:
+        layer = await _direct_parents(frontier, store, queue)
+        parents.update(layer)
+        frontier = tuple(
+            {
+                m.message_id: m
+                for m in layer.values()
+                if m.reply_to_message_id and m.message_id not in parents
+            }.values()
+        )
+        if not frontier:
+            break
+
+    chains: Chains = {}
+    for message in messages:
+        seen = {message.message_id}
+        chain: list[StoredMessage] = []
+        current = message
+        for _ in _CONTEXT_CHARS:
+            parent = parents.get(current.message_id)
+            if parent is None or parent.message_id in seen:
+                break
+            chain.append(parent)
+            seen.add(parent.message_id)
+            current = parent
+        if chain:
+            chains[message.message_id] = tuple(chain)
+    return chains
+
+
 def _source(message: StoredMessage) -> SourceRef:
     return SourceRef(
         message_id=message.source_message_id or message.message_id,
@@ -72,16 +111,18 @@ class Dialogue:
     """Only focal turns own receipts. Parents are dependent evidence, never new work."""
 
     messages: tuple[StoredMessage, ...]
-    parents: dict[str, StoredMessage]
+    parents: Chains
 
     def render(self, roster: Roster) -> tuple[tuple[str, str], ...]:
         """Keep the reply's index stable regardless of available context."""
         rows = []
         for message in self.messages:
             content = _render(message, roster)
-            if parent := self.parents.get(message.message_id):
+            chain = self.parents.get(message.message_id, ())
+            for depth in reversed(range(len(chain))):
+                parent = chain[depth]
                 token = roster.token_for(parent.author_id)
-                excerpt = _render(parent, roster)[:_PARENT_CHARS]
+                excerpt = _render(parent, roster)[: _CONTEXT_CHARS[depth]]
                 content = f'{content} [reply context only, {token}: "{excerpt}"]'
             rows.append((roster.token_for(message.author_id) or "unknown", content))
         return tuple(rows)
@@ -92,12 +133,14 @@ class Dialogue:
 
     @property
     def context(self) -> tuple[StoredMessage, ...]:
-        return tuple({m.message_id: m for m in self.parents.values()}.values())
+        return tuple({m.message_id: m for chain in self.parents.values() for m in chain}.values())
 
     def citations(self, proposal: ProposedFact) -> tuple[SourceRef, ...]:
         indexed = [self.messages[i - 1] for i in dict.fromkeys(proposal.source_message_indexes)]
         supporting = {
-            parent.message_id: parent for m in indexed if (parent := self.parents.get(m.message_id))
+            parent.message_id: parent
+            for m in indexed
+            for parent in reversed(self.parents.get(m.message_id, ()))
         }
         supporting.update({m.message_id: m for m in indexed[:-1]})
         primary = indexed[-1]
@@ -122,8 +165,7 @@ class Dialogue:
         for index in proposal.source_message_indexes:
             message = self.messages[index - 1]
             participants.add(message.author_id)
-            if parent := self.parents.get(message.message_id):
-                participants.add(parent.author_id)
+            participants.update(p.author_id for p in self.parents.get(message.message_id, ()))
         tokens = [proposal.subject_token]
         for relation in proposal.relations:
             tokens.extend(t for t in (relation.from_token, relation.to_token) if t)

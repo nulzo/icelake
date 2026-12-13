@@ -78,6 +78,8 @@ class RelationEdge(FrozenModel):
     occurrences: int = Field(default=1, ge=1)
     confidence: float = Field(default=0.5, ge=0.0, le=1.0)
     evidence_fact_ids: tuple[str, ...] = ()
+    # Request-only receipt. It must never be read back as fresh proof from storage.
+    evidence_versions: tuple[tuple[str, int], ...] = Field(default=(), exclude=True)
     valid_from: datetime | None = None
     valid_until: datetime | None = None
 
@@ -110,6 +112,8 @@ class EntityUsers(FrozenModel):
     total_evidence: int = 0
     relations: tuple[RelationEdge, ...] = ()
     evidence_fact_ids: tuple[str, ...] = ()
+
+    evidence_versions: tuple[tuple[str, int], ...] = ()
 
 
 class NeighborInfo(FrozenModel):

@@ -87,6 +87,44 @@ async def test_unavailable_parent_cannot_supply_a_short_reply(
     assert not llm.calls
 
 
+@pytest.mark.parametrize("revoked", [True, False])
+async def test_reply_chain_keeps_the_last_speaker_and_all_dependencies(
+    make_client, event_factory, revoked
+):
+    llm = ScriptedLLM({"extraction": extraction_response([])})
+    memory, _ = make_client(llm=llm)
+    await memory.start()
+    start = event_factory(content="I grind my own telescope mirrors by hand")
+    question = reply(start, event_factory(author_id=BOB, display_name="Bob", content="Every year?"))
+    answer = reply(question, event_factory(content="Yes, every winter"))
+    final = reply(answer, event_factory(author_id=CY, display_name="Cy", content="Me too"))
+    for turn in (start, question, answer):
+        await memory.observe(turn)
+        await memory.flush()
+    if revoked:
+        await memory.admin.set_opt_out(GUILD, BOB, True)
+    llm.calls.clear()
+    llm.responses["extraction"] = extraction_response(
+        [proposal("Cy grinds telescope mirrors each winter")]
+    )
+    await memory.observe(final)
+    await memory.flush()
+    if revoked:
+        assert not llm.calls
+        return
+    prompt = llm.calls[0].messages[-1].content
+    assert "[msg:1] p0: Me too" in prompt and prompt.count("reply context only") == 3
+    assert (
+        prompt.index(start.content) < prompt.index(question.content) < prompt.index(answer.content)
+    )
+    (fact,) = (await memory.facts.list_for_subject(GUILD, CY)).items
+    assert [r.author_id for r in fact.citations] == [ALICE, BOB, ALICE, CY]
+    assert [r.role for r in fact.citations] == [SourceRole.SUPPORTING] * 3 + [SourceRole.PRIMARY]
+    assert not (await memory.facts.list_for_subject(GUILD, ALICE)).items
+    assert await memory.delete_source(GUILD, question.message_id) == 1
+    assert not (await memory.facts.list_for_subject(GUILD, CY)).items
+
+
 async def test_claim_local_participants_and_subject_validation(make_client, event_factory):
     llm = ScriptedLLM(
         {

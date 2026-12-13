@@ -5,6 +5,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime
 
+from icelake.graph.topics import TopicCatalog
 from icelake.models.graph import NodeType
 from icelake.models.retrieval import ChannelName
 from icelake.ports.llm import Embedder
@@ -143,6 +144,7 @@ async def entity_channel(
     guild_id: str,
     query_text: str,
     limit: int,
+    topics: TopicCatalog | None = None,
 ) -> ChannelOutput:
     """Exact entity-alias hits from the query text, longest match first.
 
@@ -150,7 +152,7 @@ async def entity_channel(
     ``board-games`` alias instead of missing on "board" + "games". A matched
     span is consumed, so its sub-phrases are not looked up again.
     """
-    from icelake.identity.aliases import normalize_alias
+    from icelake.identity.aliases import alias_slug, normalize_alias
 
     # Word tokens only — punctuation ("games?") must not break alias lookup.
     words = re.findall(r"[a-z0-9]+", normalize_alias(query_text))[:_ENTITY_MAX_WORDS]
@@ -171,8 +173,10 @@ async def entity_channel(
     index = 0
     while index < len(words):
         for size, alias in spans[index]:
-            if alias in matches:
-                slugs[matches[alias]] = None
+            resolved = matches.get(alias) or alias_slug(alias)
+            if alias in matches or (topics and resolved in topics.index):
+                for slug in topics.variants(resolved) if topics else (resolved,):
+                    slugs[slug] = None
                 index += size
                 break
         else:

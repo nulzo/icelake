@@ -42,6 +42,7 @@ from icelake.models.graph import (
 from icelake.models.identity import AliasRecord, AliasSource
 from icelake.models.recovery import ProjectionJob
 from icelake.ports.store import NodeRef
+from icelake.support import EvidenceStore, Support
 
 
 def _serialized[**P, R](
@@ -57,16 +58,17 @@ def _serialized[**P, R](
     return call
 
 
-class InMemoryStore:
+class InMemoryStore(EvidenceStore):
     """Dict-backed implementation of :class:`~icelake.ports.MemoryStore`."""
 
     def __init__(self) -> None:
         self._lock = asyncio.Lock()
+        self._supports: dict[tuple[str, str], dict[str, Support]] = {}
         self._facts: dict[tuple[str, str], FactRecord] = {}
         self._history: dict[str, list[FactHistoryEntry]] = {}
         self._aliases: dict[tuple[str, str], AliasRecord] = {}
         self._links: dict[str, list[LinkRow]] = {}
-        self._relations: dict[tuple[str, str, str, str, str], RelationEdge] = {}
+        self._relations: dict[tuple[str, NodeRef, NodeRef, str], RelationEdge] = {}
         self._entities: dict[tuple[str, str], EntityRecord] = {}
         self._entity_aliases: dict[tuple[str, str], str] = {}
         self._summaries: dict[tuple[str, str | None], ProfileSummary] = {}
@@ -262,7 +264,28 @@ class InMemoryStore:
         return None
 
     @_serialized
-    async def reinforce_fact(
+    async def put_support(self, guild_id: str, fact_id: str, group: Support) -> bool:
+        groups = self._supports.setdefault((guild_id, fact_id), {})
+        if group.key in groups:
+            return False
+        groups[group.key] = group
+        return True
+
+    @_serialized
+    async def supports(self, guild_id: str, fact_id: str, *, limit: int) -> tuple[Support, ...]:
+        groups = self._supports.get((guild_id, fact_id), {})
+        return tuple(
+            sorted(groups.values(), key=lambda x: (x.observed_at, x.key), reverse=True)[:limit]
+        )
+
+    @_serialized
+    async def remove_supports(self, guild_id: str, fact_id: str, message_id: str) -> int:
+        groups = self._supports.get((guild_id, fact_id), {})
+        keys = [k for k, v in groups.items() if any(r.message_id == message_id for r in v.refs)]
+        return sum(groups.pop(k).occurrences for k in keys)
+
+    @_serialized
+    async def apply_reinforcement(
         self,
         guild_id: str,
         fact_id: str,
@@ -273,12 +296,13 @@ class InMemoryStore:
         expires_at: datetime | None,
         tier: MemoryTier,
         confidence: float,
-        extra_citations: tuple[SourceRef, ...] = (),
+        citations: tuple[SourceRef, ...] | None = None,
+        updated_at: datetime | None = None,
     ) -> FactRecord | None:
         record = self._fact(guild_id, fact_id)
         if record is None:
             return None
-        merged_citations = record.citations + tuple(extra_citations)
+
         updated = record.model_copy(
             update={
                 "occurrences": record.occurrences + occurrences_delta,
@@ -287,8 +311,8 @@ class InMemoryStore:
                 "expires_at": expires_at,
                 "tier": tier,
                 "confidence": confidence,
-                "citations": merged_citations[:8],
-                "updated_at": last_reinforced_at,
+                "citations": record.citations if citations is None else citations,
+                "updated_at": updated_at or last_reinforced_at,
                 "version": record.version + 1,
             }
         )
@@ -378,7 +402,14 @@ class InMemoryStore:
             for record in self._facts.values()
             if record.guild_id == guild_id
             and record.is_active
-            and any(ref.message_id == message_id for ref in record.citations)
+            and (
+                any(ref.message_id == message_id for ref in record.citations)
+                or any(
+                    ref.message_id == message_id
+                    for group in self._supports.get((guild_id, record.id), {}).values()
+                    for ref in group.refs
+                )
+            )
         )[:limit]
 
     @_serialized
@@ -391,6 +422,7 @@ class InMemoryStore:
         active_only: bool = True,
         limit: int = 50,
         cursor: str | None = None,
+        newest_first: bool = False,
     ) -> Page[FactRecord]:
         selected = []
         for record in self._facts.values():
@@ -403,15 +435,14 @@ class InMemoryStore:
                 continue
             if active_only and not self._active(record):
                 continue
+            if cursor and (record.id >= cursor if newest_first else record.id <= cursor):
+                continue
             selected.append(record)
-        selected.sort(key=lambda r: r.id)
-        start = 0
-        if cursor:
-            start = next((i for i, r in enumerate(selected) if r.id > cursor), len(selected))
-        window = selected[start : start + limit]
+        selected.sort(key=lambda r: r.id, reverse=newest_first)
+        window = selected[:limit]
+        next_cursor = window[-1].id if len(selected) > limit and window else None
         generations = await generation_map(self, guild_id, tuple(window))
         window = [r for r in window if not fact_fenced(r, generations)]
-        next_cursor = window[-1].id if len(window) == limit else None
         return Page(items=tuple(window), next_cursor=next_cursor)
 
     @_serialized
@@ -595,8 +626,13 @@ class InMemoryStore:
     # -- relations -------------------------------------------------------------
 
     @staticmethod
-    def _edge_key(edge: RelationEdge) -> tuple[str, str, str, str, str]:
-        return (edge.guild_id, edge.src_id, edge.dst_id, edge.verb, edge.polarity.value)
+    def _edge_key(edge: RelationEdge) -> tuple[str, NodeRef, NodeRef, str]:
+        return (
+            edge.guild_id,
+            (edge.src_type, edge.src_id),
+            (edge.dst_type, edge.dst_id),
+            edge.verb,
+        )
 
     @_serialized
     async def upsert_relation(self, edge: RelationEdge) -> RelationEdge:
@@ -636,6 +672,30 @@ class InMemoryStore:
             and edge.dst_type == dst[0]
             and edge.valid_until is None
         )
+
+    @_serialized
+    async def topic_page(
+        self,
+        guild_id: str,
+        anchor: tuple[NodeType, str],
+        *,
+        incoming: bool,
+        after: tuple[str, str, str] | None,
+        limit: int,
+    ) -> tuple[RelationEdge, ...]:
+        def key(e: RelationEdge) -> tuple[str, str, str]:
+            return (e.src_type, e.src_id, e.verb) if incoming else (e.dst_type, e.dst_id, e.verb)
+
+        matches = [
+            e
+            for e in self._relations.values()
+            if e.guild_id == guild_id
+            and e.valid_until is None
+            and e.dst_type is NodeType.ENTITY
+            and ((e.dst_type, e.dst_id) if incoming else (e.src_type, e.src_id)) == anchor
+            and (after is None or key(e) > after)
+        ]
+        return tuple(sorted(matches, key=key)[:limit])
 
     @_serialized
     async def incident_edges(
@@ -1011,6 +1071,7 @@ class InMemoryStore:
             if gid == guild_id and user_id in fact_participants(record):
                 self._facts.pop((gid, record.id))
                 self._history.pop(record.id, None)
+                self._supports.pop((gid, record.id), None)
                 self._links.pop(record.id, None)
         await self.bump_governance_generation(guild_id, user_id)
         await self.delete_aliases_for_user(guild_id, user_id)

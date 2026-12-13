@@ -22,9 +22,10 @@ from icelake.models.backup import BackupManifest
 from icelake.models.facts import FactRecord
 from icelake.models.graph import EntityRecord, RelationEdge
 from icelake.models.recovery import ProjectionJob
+from icelake.support import EvidenceStore
 
 
-class SqliteStore(FactsMixin, IdentityGraphMixin):
+class SqliteStore(FactsMixin, IdentityGraphMixin, EvidenceStore):
     """Implements :class:`~icelake.ports.MemoryStore` and hosts the queue."""
 
     def __init__(self, url: str = "sqlite:///icelake.db") -> None:

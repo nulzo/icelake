@@ -25,6 +25,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from pydantic import Field, field_validator, model_validator
 
 from icelake.errors import ConfigError
+from icelake.graph.topics import TopicCatalog
 from icelake.models.common import FrozenModel
 
 
@@ -309,6 +310,7 @@ class LifecycleConfig(FrozenModel):
 
 
 class RetrievalConfig(FrozenModel):
+    topics: TopicCatalog = Field(default_factory=TopicCatalog)
     rrf_k: int = Field(default=60, ge=1)
     recall_limit: int = Field(default=50, ge=5)
     rerank_pool_size: int = Field(default=100, ge=10)

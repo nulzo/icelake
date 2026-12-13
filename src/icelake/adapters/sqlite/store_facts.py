@@ -26,6 +26,7 @@ from icelake.models.facts import (
     SourceRef,
 )
 from icelake.models.graph import EntityRecord, RelationEdge
+from icelake.support import Support
 
 
 def parse_moment(value: str | None) -> datetime | None:
@@ -196,7 +197,39 @@ class FactsMixin:
         )
         return record_from_row(row) if row else None
 
-    async def reinforce_fact(
+    async def put_support(self, guild_id: str, fact_id: str, group: Support) -> bool:
+        rows = await self._db.execute_returning(
+            "INSERT INTO dm_supports(guild_id,fact_id,key,observed_at,payload) VALUES(?,?,?,?,?) "
+            "ON CONFLICT(guild_id,fact_id,key) DO NOTHING RETURNING seq",
+            (guild_id, fact_id, group.key, iso(group.observed_at), group.model_dump_json()),
+        )
+        if not rows:
+            return False
+        await self._db.execute(
+            "INSERT INTO dm_support_sources(guild_id,message_id,support_seq) "
+            "SELECT DISTINCT ?,value,? FROM json_each(?)",
+            (guild_id, rows[0]["seq"], dumps([r.message_id for r in group.refs])),
+        )
+        return True
+
+    async def supports(self, guild_id: str, fact_id: str, *, limit: int) -> tuple[Support, ...]:
+        rows = await self._db.query(
+            "SELECT payload FROM dm_supports WHERE guild_id=? AND fact_id=? "
+            "ORDER BY observed_at DESC,key DESC LIMIT ?",
+            (guild_id, fact_id, limit),
+        )
+        return tuple(Support.model_validate_json(row["payload"]) for row in rows)
+
+    async def remove_supports(self, guild_id: str, fact_id: str, message_id: str) -> int:
+        rows = await self._db.execute_returning(
+            "DELETE FROM dm_supports WHERE guild_id=? AND fact_id=? AND seq IN "
+            "(SELECT support_seq FROM dm_support_sources WHERE guild_id=? AND message_id=?) "
+            "RETURNING json_extract(payload,'$.occurrences') AS n",
+            (guild_id, fact_id, guild_id, message_id),
+        )
+        return sum(int(row["n"]) for row in rows)
+
+    async def apply_reinforcement(
         self,
         guild_id: str,
         fact_id: str,
@@ -207,19 +240,12 @@ class FactsMixin:
         expires_at: datetime | None,
         tier: MemoryTier,
         confidence: float,
-        extra_citations: tuple[SourceRef, ...] = (),
+        citations: tuple[SourceRef, ...] | None = None,
+        updated_at: datetime | None = None,
     ) -> FactRecord | None:
-        current = await self.get_fact(guild_id, fact_id)
-        if current is None:
-            return None
-        merged_citations: list[SourceRef] = []
-        if extra_citations:
-            merged_citations = (list(current.citations) + list(extra_citations))[:8]
-        citation_sql = "citations=?, " if extra_citations else ""
+        citation_sql = "citations=?, " if citations is not None else ""
         citation_param = (
-            [dumps([c.model_dump(mode="json") for c in merged_citations])]
-            if extra_citations
-            else []
+            [dumps([c.model_dump(mode="json") for c in citations])] if citations is not None else []
         )
         # occurrences increments server-side: concurrent reinforcements cannot
         # lose counts (optimistic concurrency on a read-modify-write would).
@@ -237,7 +263,7 @@ class FactsMixin:
                 tier.value,
                 confidence,
                 *citation_param,
-                iso(last_reinforced_at),
+                iso(updated_at or last_reinforced_at),
                 guild_id,
                 fact_id,
             ),
@@ -323,9 +349,11 @@ class FactsMixin:
     ) -> tuple[FactRecord, ...]:
         rows = await self._db.query(
             "SELECT * FROM dm_facts WHERE guild_id=? AND valid_until IS NULL "
-            "AND superseded_by_id IS NULL AND EXISTS (SELECT 1 FROM json_each(citations) "
-            "WHERE json_extract(value, '$.message_id')=?) LIMIT ?",
-            (guild_id, message_id, limit),
+            "AND superseded_by_id IS NULL AND (EXISTS (SELECT 1 FROM json_each(citations) "
+            "WHERE json_extract(value, '$.message_id')=?) OR id IN (SELECT s.fact_id "
+            "FROM dm_support_sources r JOIN dm_supports s ON s.seq=r.support_seq "
+            "WHERE r.guild_id=? AND r.message_id=?)) LIMIT ?",
+            (guild_id, message_id, guild_id, message_id, limit),
         )
         return tuple(record_from_row(row) for row in rows)
 
@@ -338,28 +366,32 @@ class FactsMixin:
         active_only: bool = True,
         limit: int = 50,
         cursor: str | None = None,
+        newest_first: bool = False,
     ) -> Page[FactRecord]:
         conditions = ["guild_id=?"]
         params: list[object] = [guild_id]
         if subject_id is None:
             conditions.append("subject_id IS NULL")
         else:
-            conditions.append("(subject_id=? OR (? AND subject_id IS NULL))")
-            params.extend([subject_id, int(include_server)])
+            conditions.append(
+                "(subject_id=? OR subject_id IS NULL)" if include_server else "subject_id=?"
+            )
+            params.append(subject_id)
         if active_only:
             conditions.append("valid_until IS NULL AND superseded_by_id IS NULL")
         if cursor:
-            conditions.append("id>?")
+            conditions.append("id<?" if newest_first else "id>?")
             params.append(cursor)
-        params.append(limit)
+        order = "DESC" if newest_first else "ASC"
+        params.append(limit + 1)
         rows = await self._db.query(
-            f"SELECT * FROM dm_facts WHERE {' AND '.join(conditions)} ORDER BY id LIMIT ?",
+            f"SELECT * FROM dm_facts WHERE {' AND '.join(conditions)} ORDER BY id {order} LIMIT ?",
             tuple(params),
         )
-        items = tuple(record_from_row(r) for r in rows)
+        items = tuple(record_from_row(r) for r in rows[:limit])
+        next_cursor = items[-1].id if len(rows) > limit and items else None
         generations = await generation_map(self, guild_id, items)
         items = tuple(r for r in items if not fact_fenced(r, generations))
-        next_cursor = items[-1].id if len(items) == limit and items else None
         return Page(items=items, next_cursor=next_cursor)
 
     async def top_strength_facts(

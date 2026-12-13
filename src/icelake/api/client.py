@@ -24,7 +24,7 @@ from icelake.attribution import AttributedReply, ReplyAttribution, attribute
 from icelake.citations import Citations
 from icelake.config import MemoryConfig, StorageBackend
 from icelake.consolidation.service import ConsolidationService
-from icelake.errors import ConfigError
+from icelake.errors import ConfigError, StorageUnavailableError
 from icelake.identity.aliases import strongest_alias
 from icelake.identity.guards import BotGuard, ConsentPolicy, SubjectGate
 from icelake.ingest.pipeline import SERVER_SUBJECT_KEY, IngestPipeline
@@ -36,7 +36,7 @@ from icelake.models.admin import (
     HealthStatus,
     MeterSnapshot,
 )
-from icelake.models.common import TokenUsage
+from icelake.models.common import Page, TokenUsage
 from icelake.models.events import (
     IgnoreReason,
     MessageEvent,
@@ -346,6 +346,7 @@ class DiscordMemory:
         )
         self.identity = IdentityApi(self._store, startup_gate=_group_gate)
         self.graph = GraphApi(
+            topics=config.retrieval.topics,
             store=self._store,
             startup_gate=_group_gate,
             subject_gate=self._subject_gate,
@@ -921,6 +922,57 @@ class DiscordMemory:
             )
         citations.retain_memory(allowed)
 
+    async def profile_page(
+        self,
+        guild_id: str,
+        user_id: str,
+        *,
+        audience: Audience | None,
+        limit: int = 20,
+        cursor: str | None = None,
+        active_only: bool = True,
+    ) -> Page[FactRecord]:
+        """Browse one member in descending creation-ID order under current permissions.
+
+        A cursor is the last returned fact ID. Reinforcement never reorders a page.
+        Recheck the destination on each read and withhold inaccessible cursor IDs.
+        """
+        if not user_id or not 1 <= limit <= 100:
+            raise ValueError("Supply a member and a page size between 1 and 100")
+        await self.ensure_started()
+        found: list[FactRecord] = []
+        restricted = False
+        for _ in range(16):
+            page = await self._store.list_facts(
+                guild_id,
+                subject_id=user_id,
+                active_only=active_only,
+                include_server=False,
+                limit=128,
+                cursor=cursor,
+                newest_first=True,
+            )
+            records = tuple(f for f in page.items if f.subject_id == user_id)
+            try:
+                found.extend(
+                    await self._visible_records(
+                        guild_id, records, audience=audience, active_only=active_only, strict=True
+                    )
+                )
+            except MemoryAccessError as exc:
+                if audience is None or exc.status is not AccessStatus.RESTRICTED:
+                    raise
+                restricted = True
+            cursor = page.next_cursor
+            if len(found) > limit or not cursor:
+                break
+        if not found and cursor:
+            raise StorageUnavailableError("Profile scan incomplete")
+        if not found and restricted:
+            raise MemoryAccessError(AccessStatus.RESTRICTED)
+        more = len(found) > limit or bool(cursor)
+        return Page(items=tuple(found[:limit]), next_cursor=found[:limit][-1].id if more else None)
+
     async def visible_facts(
         self,
         guild_id: str,
@@ -938,11 +990,24 @@ class DiscordMemory:
         of looking like an empty store. No denied evidence is exposed.
         """
         await self.ensure_started()
+        records = await self._store.get_facts(guild_id, fact_ids)
+        return await self._visible_records(
+            guild_id, records, audience=audience, active_only=active_only, strict=strict
+        )
+
+    async def _visible_records(
+        self,
+        guild_id: str,
+        records: tuple[FactRecord, ...],
+        *,
+        audience: Audience | None,
+        active_only: bool,
+        strict: bool,
+    ) -> tuple[FactRecord, ...]:
         if audience is None and self.config.access.enabled and self.config.access.require_audience:
             if strict:
                 raise MemoryAccessError(AccessStatus.RESTRICTED)
             return ()
-        records = await self._store.get_facts(guild_id, fact_ids)
         records = await self._subject_gate.filter_records(guild_id, records)
         if active_only:
             records = tuple(r for r in records if r.is_active and r.is_valid_at(self._clock.now()))

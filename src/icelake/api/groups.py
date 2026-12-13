@@ -8,8 +8,12 @@ from itertools import batched
 from pathlib import Path
 from typing import Any
 
+from icelake.errors import StorageUnavailableError
 from icelake.governance import fact_participants
 from icelake.graph.collapse import collapse_edges, twin_refs
+from icelake.graph.discovery import Edges, TopicReader
+from icelake.graph.episodes import Firsthand
+from icelake.graph.topics import TopicCatalog, TopicIntent
 from icelake.identity.aliases import normalize_alias, weight_for_source
 from icelake.identity.guards import BotGuard, ConsentPolicy, SubjectGate
 from icelake.identity.resolver import IdentityResolver
@@ -151,10 +155,12 @@ class GraphApi:
         subject_gate: SubjectGate | None = None,
         audience_gate: AudienceGate | None = None,
         audience: Audience | None = None,
+        topics: TopicCatalog | None = None,
         clock: Clock | None = None,
     ) -> None:
         self._clock = clock or SystemClock()
         self._audience_gate = audience_gate or AudienceGate()
+        self._topics = topics or TopicCatalog()
         self._audience = audience
         self._store = store
         self._gate = startup_gate or _noop_gate
@@ -168,6 +174,7 @@ class GraphApi:
         No mutable request scope is shared between concurrent turns.
         """
         return GraphApi(
+            topics=self._topics,
             store=self._store,
             startup_gate=self._gate,
             subject_gate=self._subject_gate,
@@ -182,6 +189,7 @@ class GraphApi:
         edges: tuple[RelationEdge, ...],
         *,
         linked: dict[str, str] | None = None,
+        firsthand: Firsthand | None = None,
     ) -> tuple[RelationEdge, ...]:
         """Rewrite entity endpoints that are bridged members into user nodes."""
         await self._gate()
@@ -202,14 +210,26 @@ class GraphApi:
         allowed = await self._subject_gate.allowed_ids(guild_id, participants)
         now = self._clock.now()
         eligible = {
-            record.id
+            record.id: record.version
             for record in records
             if record.is_active
             and record.is_valid_at(now)
             and allowed.issuperset(fact_participants(record))
         }
+        if firsthand:
+            for record in records:
+                if record.id in eligible:
+                    firsthand.observe(record)
         return tuple(
-            edge
+            edge.model_copy(
+                update={
+                    "evidence_versions": tuple(
+                        (fid, eligible[fid]) for fid in edge.evidence_fact_ids
+                    )
+                }
+            )
+            if self._audience is not None
+            else edge
             for edge in edges
             if (edge.src_type is not NodeType.USER or edge.src_id in allowed)
             and (edge.dst_type is not NodeType.USER or edge.dst_id in allowed)
@@ -217,9 +237,26 @@ class GraphApi:
                 bool(edge.evidence_fact_ids) and set(edge.evidence_fact_ids).issubset(eligible)
                 if self._audience is not None
                 else not edge.evidence_fact_ids
-                or bool(eligible.intersection(edge.evidence_fact_ids))
+                or bool(eligible.keys() & set(edge.evidence_fact_ids))
             )
         )
+
+    async def _topics_for(
+        self, guild_id: str, intent: TopicIntent = TopicIntent.ANY
+    ) -> TopicReader:
+        await self._gate()
+        linked = await self._store.entities_linked_to_users(guild_id)
+
+        firsthand = (
+            Firsthand(self._clock.now())
+            if intent in (TopicIntent.RECURRING, TopicIntent.EXPERIENCE)
+            else None
+        )
+
+        async def verify(edges: Edges) -> Edges:
+            return await self._collapse(guild_id, edges, linked=linked, firsthand=firsthand)
+
+        return TopicReader(self._store, guild_id, linked, self._topics, verify, firsthand)
 
     async def _incident(
         self, guild_id: str, user_id: str, *, limit: int
@@ -253,24 +290,21 @@ class GraphApi:
         linked member before the pair filter, so a stored user→entity edge
         counts when the entity is the other person.
         """
-        left, right = await asyncio.gather(
-            self._incident(guild_id, src_user_id, limit=200),
-            self._incident(guild_id, dst_user_id, limit=200),
-        )
-        pair = {src_user_id, dst_user_id}
-        seen: set[tuple[str, str, str]] = set()
-        edges: list[RelationEdge] = []
-        for e in (*left, *right):
-            if (
-                e.src_type is NodeType.USER
-                and e.dst_type is NodeType.USER
-                and {e.src_id, e.dst_id} == pair
-            ):
-                key = (e.src_id, e.dst_id, e.verb)
-                if key not in seen:
-                    seen.add(key)
-                    edges.append(e)
-        return tuple(sorted(edges, key=lambda e: -e.weight))
+        await self._gate()
+        linked = await self._store.entities_linked_to_users(guild_id)
+        left = twin_refs(src_user_id, linked)
+        right = twin_refs(dst_user_id, linked)
+        if len(left) * len(right) > 64:
+            raise StorageUnavailableError("Too many linked identities to verify the pair")
+        pairs = (pair for a in left for b in right for pair in ((a, b), (b, a)))
+        raw: list[RelationEdge] = []
+        for batch in batched(pairs, 8):
+            rows = await asyncio.gather(
+                *(self._store.edges_between(guild_id, a, b) for a, b in batch)
+            )
+            raw.extend(edge for group in rows for edge in group)
+        visible = await self._collapse(guild_id, tuple(raw), linked=linked)
+        return tuple(sorted(visible, key=lambda e: (-e.weight, e.src_id, e.verb)))
 
     async def relations_of(
         self,
@@ -297,8 +331,9 @@ class GraphApi:
         )
         if slug is None:
             slug = alias_slug(entity_name_or_slug)
-        edges = await self._store.entity_stance_edges(guild_id, slug, limit=limit)
-        edges = await self._collapse(guild_id, edges)
+        reader = await self._topics_for(guild_id)
+        slug = self._topics.canonical(slug)
+        edges = await reader.members(slug, TopicIntent.ANY, limit)
         entity = await self._store.get_entity(guild_id, slug)
         return StanceSummary(
             entity_slug=slug,
@@ -347,32 +382,21 @@ class GraphApi:
         user_ids: tuple[str, ...],
         *,
         limit: int = 10,
+        intent: TopicIntent = TopicIntent.ANY,
     ) -> tuple[tuple[RelationEdge, ...], ...]:
         """Entity edges over the intersection of ALL members' hubs (N-way).
 
         A hub survives only when every member touches it — this is the true
-        intersection, not a union of pairwise overlaps. One incident fetch per
+        intersection, not a union of pairwise overlaps. Reads page over each
         member, identity-collapsed so a member named as an entity never counts
         as a shared hobby. Output aligns with ``user_ids`` order.
         """
         ids = tuple(dict.fromkeys(user_ids))
         if len(ids) < 2:
             return tuple(() for _ in ids)
-        per_user = await asyncio.gather(
-            *(self._incident(guild_id, user_id, limit=200) for user_id in ids)
-        )
-        entity_sets = [
-            {e.dst_id for e in edges if e.dst_type is NodeType.ENTITY} for edges in per_user
-        ]
-        common = set.intersection(*entity_sets)
-        if not common:
-            return tuple(() for _ in ids)
-        ranked = tuple(dict.fromkeys(e.dst_id for e in per_user[0] if e.dst_id in common))[:limit]
-        keep = set(ranked)
-        return tuple(
-            tuple(e for e in edges if e.dst_type is NodeType.ENTITY and e.dst_id in keep)
-            for edges in per_user
-        )
+        intent = TopicIntent(intent)
+        reader = await self._topics_for(guild_id, intent)
+        return await reader.shared(ids, limit, intent)
 
     async def users_for_entity(
         self,
@@ -380,6 +404,7 @@ class GraphApi:
         entity_name_or_slug: str,
         *,
         limit: int = 100,
+        intent: TopicIntent = TopicIntent.ANY,
     ) -> EntityUsers:
         """Every member connected to a thing — the "who likes golf?" read.
 
@@ -398,14 +423,25 @@ class GraphApi:
         )
         if slug is None:
             slug = alias_slug(entity_name_or_slug)
-        edges, linked_rows, entity = await asyncio.gather(
-            self._store.entity_stance_edges(guild_id, slug, limit=limit),
-            self._store.links_for_node(
-                guild_id, NodeType.ENTITY, slug, active_only=True, limit=limit
-            ),
-            self._store.get_entity(guild_id, slug),
+        intent = TopicIntent(intent)
+        reader = await self._topics_for(guild_id, intent)
+        slug = self._topics.canonical(slug)
+        edges = await reader.members(slug, intent, limit)
+        entity = await self._store.get_entity(guild_id, slug)
+        linked_rows = (
+            await self._store.links_for_nodes(
+                guild_id,
+                tuple(
+                    (NodeType.ENTITY, term)
+                    for term in self._topics.variants(slug)
+                    if term not in reader.linked
+                ),
+                active_only=True,
+                limit_per_node=limit,
+            )
+            if intent is TopicIntent.ANY
+            else ()
         )
-        edges = await self._collapse(guild_id, edges)
 
         def bucket(polarity: Polarity) -> tuple[str, ...]:
             return tuple(
@@ -427,6 +463,15 @@ class GraphApi:
         )
         if self._audience is not None:
             records = await self._audience_gate.filter(guild_id, self._audience, records)
+        named = {e.src_id for e in edges}
+        extras: set[str] = set()
+        selected = []
+        for record in records:
+            ids = {u for u in (record.subject_id, record.attribution.speaker_id) if u}
+            if ids and len(named | extras | ids) <= limit:
+                extras.update(ids)
+                selected.append(record)
+        records = tuple(selected)
         mentioned = tuple(
             dict.fromkeys(
                 user_id
@@ -444,6 +489,12 @@ class GraphApi:
             mentioned=mentioned,
             total_evidence=sum(edge.occurrences for edge in edges),
             relations=edges,
+            evidence_versions=tuple(
+                dict.fromkeys(
+                    [v for e in edges for v in e.evidence_versions]
+                    + [(r.id, r.version) for r in records]
+                )
+            ),
             evidence_fact_ids=tuple(
                 dict.fromkeys(
                     [fid for edge in edges for fid in edge.evidence_fact_ids]

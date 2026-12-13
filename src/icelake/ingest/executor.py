@@ -34,8 +34,6 @@ from icelake.ports.vectors import VectorIndex
 
 logger = logging.getLogger(__name__)
 
-MAX_CITATIONS_PER_FACT = 8
-
 
 @dataclass(slots=True)
 class CommitSummary:
@@ -201,6 +199,7 @@ class FactCommitter:
             tier=tier,
             confidence=new_confidence,
             extra_citations=source_refs,
+            observation_confidence=proposal.confidence,
         )
         return updated or existing
 

@@ -14,14 +14,25 @@ TASK: From NEW MESSAGES, extract durable facts worth remembering weeks from now.
 
 RULES:
 - Each numbered message is spoken by the token before its text. An appended
-  [reply context only, ...] is another turn. Use it to resolve short answers
-  and pronouns, never to learn a new claim from the parent alone. "Me too"
+  [reply context only, ...] is an earlier turn. These run oldest to newest,
+  ending with the direct parent. Resolve short answers and pronouns only
+  when unambiguous. Do not learn claims from earlier turns alone. "Me too"
   adopts only the unambiguous proposition. Keep the new speaker as subject.
 - Preserve who does an activity, enjoys doing it, dislikes it, merely discusses
   it, or used to do it. Write separate claims for independent preferences.
   For shared activities, use a consistent specific concept (e.g. "making
   juice from scratch") and the correct verb for each person. Distinguish
   drinking juice from making it. Never infer friendship from a shared topic.
+- Use an atomic verb per relation. Use makes, plays, uses, owns, enjoys,
+  dislikes, discusses, plans_to_buy, used_to_make, or stopped_using when
+  directly supported. Never turn "thinking about buying" into ownership,
+  a quoted remark into the speaker's belief, or a joke into a biography.
+  Keep numbers and units grounded. Labels and model numbers are not quantities.
+- A substantive recipe, troubleshooting step or technique may support a
+  neutral discusses relation for its author. Ignore passing mentions and
+  reactions. Never infer frequency from one episode. For first-hand past
+  experience use has_made, has_used, has_built or has_repaired. That alone
+  does not imply current practice, expertise or willingness to help.
 - Bind people with roster tokens ONLY in subject_token, speaker_token, and
   relation from_token/to_token (p0, p1, ... from PARTICIPANTS).
 - Use subject_token="server" for community-wide facts: culture, norms, and shared

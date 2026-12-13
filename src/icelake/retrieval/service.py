@@ -374,6 +374,7 @@ class RecallService:
             )
         if ChannelName.ENTITY in selected:
             tasks[ChannelName.ENTITY] = ch.entity_channel(
+                topics=self._config.topics,
                 store=self._store,
                 guild_id=guild_id,
                 query_text=text,
@@ -462,17 +463,17 @@ class RecallService:
     ) -> ch.ChannelOutput:
         from icelake.models.graph import NodeType
 
-        linked = await self._store.links_for_node(
+        linked = await self._store.links_for_nodes(
             query.guild_id,
-            NodeType.ENTITY,
-            slug,
+            tuple((NodeType.ENTITY, key) for key in self._config.topics.variants(slug)),
             active_only=True,
-            limit=self._config.recall_limit,
+            limit_per_node=self._config.recall_limit,
         )
+        ids = tuple(dict.fromkeys(record.id for _row, record in linked))[
+            : self._config.recall_limit
+        ]
         return ch.ChannelOutput(
-            channel=ChannelName.ENTITY,
-            ranked_ids=tuple(record.id for _row, record in linked),
-            entity={record.id: 1.0 for _row, record in linked},
+            channel=ChannelName.ENTITY, ranked_ids=ids, entity=dict.fromkeys(ids, 1.0)
         )
 
     async def _materialize(

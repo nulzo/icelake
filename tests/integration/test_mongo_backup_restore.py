@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import os
 import shutil
+from datetime import UTC, datetime
 
 import pytest
 
 from icelake.adapters.mongo import MongoStore
 from icelake.adapters.mongo.backup import MongoReplicaBackup
-from icelake.models.facts import FactRecord
+from icelake.models.facts import FactRecord, SourceRef
 from icelake.models.recovery import ProjectionJob
 
 
@@ -23,8 +24,21 @@ async def test_native_mongo_restore_drill(mongo_store, tmp_path):
     target = MongoStore(target_uri, database=source.db.name)
     try:
         async with source.transaction():
-            await source.insert_fact(
-                FactRecord(id="f", guild_id="g", text="durable restore sentinel")
+            ref = SourceRef(message_id="first", channel_id="c", guild_id="g", author_id="u")
+            fact = FactRecord(
+                id="f", guild_id="g", text="durable restore sentinel", citations=(ref,)
+            )
+            await source.insert_fact(fact)
+            await source.reinforce_fact(
+                "g",
+                "f",
+                occurrences_delta=1,
+                strength=2,
+                last_reinforced_at=datetime.now(UTC),
+                expires_at=None,
+                tier=fact.tier,
+                confidence=1,
+                extra_citations=(ref.model_copy(update={"message_id": "second"}),),
             )
             await source.enqueue_projection(ProjectionJob(guild_id="g", fact_id="f", version=1))
             await source.set_cursor("g", "ingest:receipt", "committed")
@@ -36,6 +50,7 @@ async def test_native_mongo_restore_drill(mongo_store, tmp_path):
         await adapter.restore(snapshot, target_uri)
         await target.setup()
         assert (await target.get_fact("g", "f")).text == "durable restore sentinel"
+        assert len(await target.supports("g", "f", limit=5)) == 2
         assert await target.get_opt_out("g", "blocked")
         assert (await target.consent_state("g", "erased")).generation == 1
         assert await target.get_cursor("g", "ingest:receipt") == "committed"

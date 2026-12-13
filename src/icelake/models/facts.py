@@ -80,6 +80,7 @@ class FactHistoryKind(StrEnum):
     CREATED = "created"
     REINFORCED = "reinforced"
     SUPERSEDED = "superseded"
+    SUPPORT_WITHDRAWN = "support_withdrawn"
     INVALIDATED = "invalidated"
     REINSTATED = "reinstated"
     RELABELLED = "relabelled"

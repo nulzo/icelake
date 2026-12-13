@@ -52,11 +52,13 @@ from icelake.models.graph import (
     EntityKind,
     EntityRecord,
     LinkRow,
+    NodeType,
     Polarity,
     RelationEdge,
 )
 from icelake.models.identity import AliasRecord, AliasSource
 from icelake.models.recovery import ProjectionJob
+from icelake.support import EvidenceStore, Support
 
 
 def _iso(moment: datetime | None) -> str | None:
@@ -67,7 +69,7 @@ def _history_kind(entry: FactHistoryEntry) -> str:
     return entry.kind.value
 
 
-class MongoStore:
+class MongoStore(EvidenceStore):
     """Implements :class:`~icelake.ports.MemoryStore` on MongoDB."""
 
     def __init__(self, url: str, database: str = "icelake") -> None:
@@ -178,7 +180,14 @@ class MongoStore:
         await self.db["dm_cursors"].create_index([("guild_id", ASC), ("key", ASC)], unique=True)
         facts = self.db["dm_facts"]
         await facts.create_index([("guild_id", ASC), ("citations.message_id", ASC)])
+        supports = self.db["dm_supports"]
+        await supports.create_index([("guild_id", 1), ("fact_id", 1), ("key", 1)], unique=True)
+        await supports.create_index(
+            [("guild_id", 1), ("fact_id", 1), ("observed_at", -1), ("key", -1)]
+        )
+        await supports.create_index([("guild_id", 1), ("refs.message_id", 1), ("fact_id", 1)])
         await facts.create_index([("guild_id", ASC), ("subject_id", ASC)])
+        await facts.create_index([("guild_id", ASC), ("subject_id", ASC), ("_id", ASC)])
         await facts.create_index(
             [("guild_id", ASC), ("text", "text")],
             name="guild_fact_text",
@@ -204,6 +213,17 @@ class MongoStore:
         )
         await relations.create_index(
             [("guild_id", ASC), ("src_type", ASC), ("src_id", ASC)],
+        )
+        await relations.create_index(
+            [
+                ("guild_id", 1),
+                ("dst_type", 1),
+                ("dst_id", 1),
+                ("src_type", 1),
+                ("src_id", 1),
+                ("verb", 1),
+            ],
+            partialFilterExpression={"valid_until": None},
         )
         # Unique ACTIVE edge per (pair, verb) — the Graphiti-style invariant the
         # SQLite adapter enforces with a partial unique index.
@@ -380,7 +400,36 @@ class MongoStore:
         doc = await self.db["dm_facts"].find_one(query)
         return fact_from_doc(doc) if doc else None
 
-    async def reinforce_fact(
+    async def put_support(self, guild_id: str, fact_id: str, group: Support) -> bool:
+        result = await self.db["dm_supports"].update_one(
+            {"guild_id": guild_id, "fact_id": fact_id, "key": group.key},
+            {"$setOnInsert": group.model_dump(mode="json")},
+            upsert=True,
+        )
+        return result.upserted_id is not None
+
+    async def supports(self, guild_id: str, fact_id: str, *, limit: int) -> tuple[Support, ...]:
+        rows = (
+            self.db["dm_supports"]
+            .find(
+                {"guild_id": guild_id, "fact_id": fact_id},
+                {"_id": 0, "guild_id": 0, "fact_id": 0, "key": 0},
+            )
+            .sort([("observed_at", -1), ("key", -1)])
+            .limit(limit)
+        )
+        return tuple([Support.model_validate(row) async for row in rows])
+
+    async def remove_supports(self, guild_id: str, fact_id: str, message_id: str) -> int:
+        query = {"guild_id": guild_id, "fact_id": fact_id, "refs.message_id": message_id}
+        removed = 0
+        async for row in self.db["dm_supports"].find(query, {"occurrences": 1}):
+            removed += int(row["occurrences"])
+        if removed:
+            await self.db["dm_supports"].delete_many(query)
+        return removed
+
+    async def apply_reinforcement(
         self,
         guild_id: str,
         fact_id: str,
@@ -391,25 +440,22 @@ class MongoStore:
         expires_at: datetime | None,
         tier: MemoryTier,
         confidence: float,
-        extra_citations: tuple[SourceRef, ...] = (),
+        citations: tuple[SourceRef, ...] | None = None,
+        updated_at: datetime | None = None,
     ) -> FactRecord | None:
         update: dict[str, Any] = {
             "$inc": {"occurrences": occurrences_delta, "version": 1},
             "$set": {
                 "strength": strength,
                 "last_reinforced_at": _iso(last_reinforced_at),
+                "updated_at": _iso(updated_at or last_reinforced_at),
                 "expires_at": _iso(expires_at),
                 "tier": tier.value,
                 "confidence": confidence,
             },
         }
-        if extra_citations:
-            update["$push"] = {
-                "citations": {
-                    "$each": [c.model_dump(mode="json") for c in extra_citations],
-                    "$slice": 8,
-                }
-            }
+        if citations is not None:
+            update["$set"]["citations"] = [c.model_dump(mode="json") for c in citations]
         matched = await self.db["dm_facts"].update_one(
             {"_id": fact_id, "guild_id": guild_id, **self._ACTIVE},
             update,
@@ -487,6 +533,31 @@ class MongoStore:
             .limit(limit)
             .to_list(limit)
         )
+        # Off-page evidence is still authoritative. Skip inactive rows before limiting.
+        if len(docs) < limit:
+            pipeline: list[dict[str, Any]] = [
+                {
+                    "$match": {
+                        "guild_id": guild_id,
+                        "refs.message_id": message_id,
+                        "fact_id": {"$nin": [d["_id"] for d in docs]},
+                    }
+                },
+                {"$group": {"_id": "$fact_id"}},
+                {
+                    "$lookup": {
+                        "from": "dm_facts",
+                        "localField": "_id",
+                        "foreignField": "_id",
+                        "as": "fact",
+                    }
+                },
+                {"$unwind": "$fact"},
+                {"$replaceWith": "$fact"},
+                {"$match": {"guild_id": guild_id, **self._ACTIVE}},
+                {"$limit": limit - len(docs)},
+            ]
+            docs.extend(await (await self.db["dm_supports"].aggregate(pipeline)).to_list(limit))
         return tuple(fact_from_doc(doc) for doc in docs)
 
     async def list_facts(
@@ -498,6 +569,7 @@ class MongoStore:
         active_only: bool = True,
         limit: int = 50,
         cursor: str | None = None,
+        newest_first: bool = False,
     ) -> Page[FactRecord]:
         subject_clause: list[dict[str, Any]] = [{"subject_id": subject_id}]
         if include_server and subject_id is not None:
@@ -509,14 +581,18 @@ class MongoStore:
         if active_only:
             query.update(self._ACTIVE)
         if cursor:
-            query["_id"] = {"$gt": cursor}
+            query["_id"] = {"$lt" if newest_first else "$gt": cursor}
         docs = (
-            await self.db["dm_facts"].find(query).sort("_id", 1).limit(limit + 1).to_list(limit + 1)
+            await self.db["dm_facts"]
+            .find(query)
+            .sort("_id", -1 if newest_first else 1)
+            .limit(limit + 1)
+            .to_list(limit + 1)
         )
         items = tuple(fact_from_doc(d) for d in docs[:limit])
+        next_cursor = items[-1].id if len(docs) > limit and items else None
         generations = await generation_map(self, guild_id, items)
         items = tuple(r for r in items if not fact_fenced(r, generations))
-        next_cursor = items[-1].id if len(docs) > limit and items else None
         return Page(items=items, next_cursor=next_cursor)
 
     async def top_strength_facts(
@@ -800,6 +876,39 @@ class MongoStore:
             }
         )
         return tuple([relation_from_doc(d) async for d in cursor])
+
+    async def topic_page(
+        self,
+        guild_id: str,
+        anchor: tuple[NodeType, str],
+        *,
+        incoming: bool,
+        after: tuple[str, str, str] | None,
+        limit: int,
+    ) -> tuple[RelationEdge, ...]:
+        fixed, other = ("dst", "src") if incoming else ("src", "dst")
+        kind, uid = f"{other}_type", f"{other}_id"
+        query: dict[str, Any] = {
+            "guild_id": guild_id,
+            "valid_until": None,
+            f"{fixed}_type": anchor[0].value,
+            f"{fixed}_id": anchor[1],
+            "dst_type": "entity",
+        }
+        if after:
+            t, identifier, verb = after
+            query["$or"] = [
+                {kind: {"$gt": t}},
+                {kind: t, uid: {"$gt": identifier}},
+                {kind: t, uid: identifier, "verb": {"$gt": verb}},
+            ]
+        cursor = (
+            self.db["dm_relations"]
+            .find(query)
+            .sort([(kind, 1), (uid, 1), ("verb", 1)])
+            .limit(limit)
+        )
+        return tuple([relation_from_doc(doc) async for doc in cursor])
 
     async def incident_edges(
         self,
@@ -1233,6 +1342,9 @@ class MongoStore:
             )
         ]
         await self.db["dm_vectors"].delete_many({"_id": {"$in": owned_ids}})
+        await self.db["dm_supports"].delete_many(
+            {"guild_id": guild_id, "fact_id": {"$in": owned_ids}}
+        )
         await self.db["dm_facts"].delete_many(owned_query)
         await self.db["dm_links"].delete_many(
             {

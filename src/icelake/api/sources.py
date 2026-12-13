@@ -11,6 +11,7 @@ from pydantic import field_validator
 from icelake.models.common import FrozenModel, ensure_aware
 from icelake.models.facts import FactHistoryEntry, FactHistoryKind
 from icelake.ports.store import MemoryStore
+from icelake.support import retain_alternative
 
 
 class SourceRevision(FrozenModel):
@@ -64,16 +65,27 @@ async def invalidate_source(
         await store.set_cursor(guild_id, source_key(message_id), state.model_dump_json())
         while records := await store.facts_for_source(guild_id, message_id, limit=100):
             for record in records:
-                await store.transition_fact(
-                    guild_id, record.id, valid_until=state.changed_at, updated_at=state.changed_at
-                )
-                await store.drop_evidence_from_edges(guild_id, record.id, until=state.changed_at)
+                retained = await retain_alternative(store, record, message_id, state.changed_at)
+                if not retained:
+                    await store.transition_fact(
+                        guild_id,
+                        record.id,
+                        valid_until=state.changed_at,
+                        updated_at=state.changed_at,
+                    )
+                    await store.drop_evidence_from_edges(
+                        guild_id, record.id, until=state.changed_at
+                    )
                 await store.append_history(
                     guild_id,
                     record.id,
                     FactHistoryEntry(
                         at=state.changed_at,
-                        kind=FactHistoryKind.INVALIDATED,
+                        kind=(
+                            FactHistoryKind.SUPPORT_WITHDRAWN
+                            if retained
+                            else FactHistoryKind.INVALIDATED
+                        ),
                         fact_version=record.version,
                         detail="source deleted" if state.deleted else "source edited",
                     ),

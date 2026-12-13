@@ -356,6 +356,26 @@ class IdentityGraphMixin:
         )
         return tuple(self._edge_from_row(r) for r in rows)
 
+    async def topic_page(
+        self,
+        guild_id: str,
+        anchor: tuple[NodeType, str],
+        *,
+        incoming: bool,
+        after: tuple[str, str, str] | None,
+        limit: int,
+    ) -> tuple[RelationEdge, ...]:
+        fixed, other = ("dst", "src") if incoming else ("src", "dst")
+        order = f"{other}_type,{other}_id,verb"
+        seek = f" AND ({order}) > (?,?,?)" if after else ""
+        rows = await self._db.query(
+            f"SELECT * FROM dm_relations WHERE guild_id=? AND valid_until IS NULL "
+            f"AND {fixed}_type=? AND {fixed}_id=? AND dst_type='entity'{seek} "
+            f"ORDER BY {order} LIMIT ?",
+            (guild_id, anchor[0].value, anchor[1], *(after or ()), limit),
+        )
+        return tuple(self._edge_from_row(row) for row in rows)
+
     async def incident_edges(
         self,
         guild_id: str,
