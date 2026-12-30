@@ -11,6 +11,17 @@ of `security`, `removed`, `deprecated`, `added`, `changed`, `fixed`.
 
 <!-- towncrier release notes start -->
 
+## [1.0.0-beta.5](https://github.com/nulzo/icelake/tree/v1.0.0-beta.5) - 2026-12-30
+
+### Changed
+
+- Automatic retirement records the reason in fact history and removes expired, pruned or forgotten evidence from active relationships. MongoDB forgetting now reaches records beyond the first 5,000.
+
+### Fixed
+
+- Graph searches look past inaccessible and stale evidence before choosing paths, prioritize nearby members and show one path per destination. Preferred names now work on complete histories of up to 1,200 facts.
+
+
 ## [1.0.0-beta.4](https://github.com/nulzo/icelake/tree/v1.0.0-beta.4) - 2026-12-12
 
 ### Added

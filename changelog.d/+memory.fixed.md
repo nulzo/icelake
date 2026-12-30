@@ -1,1 +1,0 @@
-Graph searches look past inaccessible and stale evidence before choosing paths, prioritize nearby members and show one path per destination. Preferred names now work on complete histories of up to 1,200 facts.
