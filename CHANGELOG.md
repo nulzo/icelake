@@ -11,6 +11,21 @@ of `security`, `removed`, `deprecated`, `added`, `changed`, `fixed`.
 
 <!-- towncrier release notes start -->
 
+## [1.0.0-beta.6](https://github.com/nulzo/icelake/tree/v1.0.0-beta.6) - 2026-12-30
+
+### Added
+
+- Use `graph.interaction_facts` for audience-checked contact evidence and `graph.knowledge_paths` to inspect distinct actions between the same endpoints. Source snapshots can retain a known reply parent in `reply_to_message_id`. Upgrade all readers and writers together because older strict readers can reject this field.
+
+### Changed
+
+- Extraction now checks each proposed fact and directed relationship against its cited messages before saving it. This adds metered citation requests by default. Reconciliation also checks that new evidence supports the existing wording before replacing citations. Review older records separately.
+
+### Fixed
+
+- Bind speakers and mentions to cited turns, reject reversed reports and avoid linking person entities through ambiguous or partial member names.
+
+
 ## [1.0.0-beta.5](https://github.com/nulzo/icelake/tree/v1.0.0-beta.5) - 2026-12-30
 
 ### Changed
