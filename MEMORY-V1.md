@@ -19,6 +19,28 @@ Use the [140 behavioral scenarios](evals/SCENARIOS.md) to implement and test the
 * `DiscordMemory.profile_page` pages through a single member's history in descending creation-ID order. Its cursor is the last returned fact ID, so edits, reinforcement or deletion of that row do not move the boundary. A call examines at most 16 pages of 128 candidates. If no eligible item is found before that budget runs out it reports an incomplete search. For imported IDs the order is lexical and may differ from message time.
 * [Community overview](src/icelake/graph/community.py) discovers accounts from visible, firsthand memories. It preserves per-account highlights, direction on direct edges, and differing positions on shared topics. Batched neighborhoods rank separately per endpoint before limiting. The lookup uses a compound MongoDB index on server and entity slug. It requires no message replay or provider call. The [API guide](README.md#community-overview) describes page bounds and verification.
 
+### Retention and graph reads
+
+Expiry, capacity pruning and optional forgetting retire facts inside the existing
+maintenance transaction. Each writes a versioned invalidation reason, removes
+the retiring ID from active relations and closes a relation when its last proof
+goes away. MongoDB indexes evidence IDs and writes groups of 256. The in-memory
+and SQLite adapters use the same fact transition and history contract. Changing
+a cap only affects future sweeps. It never reactivates an old claim.
+
+A member neighborhood now examines a larger window before ranking eligible
+destinations. A default root read considers 512 edges per identity, including
+linked identities. Later levels expand up to 64 nodes each, reducing the read
+window as the frontier grows. Each destination occupies one slot. Results favor
+short paths, then member accounts and stronger evidence. A path through a topic
+does not imply a relationship between two members. Every step must still pass
+the original all-evidence visibility and consent checks. Stale historical edges
+outside the new maintenance flow are filtered on read. This is a bounded search.
+
+Omni sets the automatic per-member cap to 1,000. The library default stays at
+300. Preferred-name lookup accepts complete histories of up to 1,200 entries,
+leaving room for manual saves, and abstains on incomplete scans.
+
 ### Storage and rollout for this increment
 
 SQLite applies additive schema 7. MongoDB creates `dm_supports`, forward and reverse lookup indexes and a member profile index. Support rows are created on a second observation. Existing flat citations are treated as one indivisible observation because legacy boundaries are unknown. No message replay is necessary for aliases, profile paging or graph lookup. There is no automatic backfill of activity verbs or missing historical sources.

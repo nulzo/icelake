@@ -20,6 +20,7 @@ from icelake.governance import fact_fenced, fact_participants, filter_export, ge
 from icelake.graph.traversal import cap_incident
 from icelake.lifecycle.forget import select_forgotten_facts
 from icelake.lifecycle.prune import select_prune_victims_by_anchor
+from icelake.lifecycle.retire import Retirement, retire
 from icelake.models.admin import ConsentState, GuildStats, PurgeReport
 from icelake.models.common import Page
 from icelake.models.facts import (
@@ -468,10 +469,13 @@ class InMemoryStore(EvidenceStore):
         subject_ids: tuple[str, ...] | None,
         server_only: bool = False,
         limit: int = 10,
+        as_of: datetime | None = None,
     ) -> tuple[FactRecord, ...]:
         pool: list[FactRecord] = []
         for record in self._facts.values():
-            if record.guild_id != guild_id or not self._active(record):
+            if record.guild_id != guild_id:
+                continue
+            if not (record.is_valid_at(as_of) if as_of is not None else self._active(record)):
                 continue
             if server_only and not record.is_server_fact:
                 continue
@@ -776,7 +780,11 @@ class InMemoryStore(EvidenceStore):
     ) -> int:
         changed = 0
         for key, edge in list(self._relations.items()):
-            if edge.guild_id != guild_id or fact_id not in edge.evidence_fact_ids:
+            if (
+                edge.guild_id != guild_id
+                or edge.valid_until is not None
+                or fact_id not in edge.evidence_fact_ids
+            ):
                 continue
             remaining = tuple(fid for fid in edge.evidence_fact_ids if fid != fact_id)
             if remaining:
@@ -787,7 +795,9 @@ class InMemoryStore(EvidenceStore):
                     }
                 )
             else:
-                self._relations[key] = edge.model_copy(update={"valid_until": until})
+                self._relations[key] = edge.model_copy(
+                    update={"valid_until": until, "evidence_fact_ids": ()}
+                )
             changed += 1
         return changed
 
@@ -1101,19 +1111,12 @@ class InMemoryStore(EvidenceStore):
 
     @_serialized
     async def sweep_expired(self, guild_id: str, now: datetime) -> int:
-        changed = 0
-        for key, record in list(self._facts.items()):
-            if (
-                record.guild_id == guild_id
-                and record.expires_at is not None
-                and record.expires_at <= now
-                and record.is_active
-            ):
-                self._facts[key] = record.model_copy(
-                    update={"valid_until": now, "updated_at": now, "version": record.version + 1}
-                )
-                changed += 1
-        return changed
+        expired = tuple(
+            r
+            for r in self._facts.values()
+            if r.guild_id == guild_id and r.expires_at and r.expires_at <= now and r.is_active
+        )
+        return await retire(self, expired, now, Retirement.EXPIRED)
 
     @_serialized
     async def prune_to_caps(
@@ -1129,11 +1132,7 @@ class InMemoryStore(EvidenceStore):
             max_per_user=max_per_user,
             max_server=max_server,
         )
-        for victim in victims:
-            self._facts[(guild_id, victim.id)] = victim.model_copy(
-                update={"valid_until": now, "updated_at": now, "version": victim.version + 1}
-            )
-        return len(victims)
+        return await retire(self, victims, now, Retirement.PRUNED)
 
     @_serialized
     async def apply_forgetting(
@@ -1151,12 +1150,7 @@ class InMemoryStore(EvidenceStore):
             retention_floor=retention_floor,
             stability_days=stability_days,
         )
-        for victim in victims:
-            key = (victim.guild_id, victim.id)
-            self._facts[key] = victim.model_copy(
-                update={"valid_until": now, "updated_at": now, "version": victim.version + 1}
-            )
-        return len(victims)
+        return await retire(self, victims, now, Retirement.FORGOTTEN)
 
     @_serialized
     async def touch_facts(

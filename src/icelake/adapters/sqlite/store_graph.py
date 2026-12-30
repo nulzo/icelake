@@ -467,7 +467,7 @@ class IdentityGraphMixin:
                 )
             else:
                 await self._db.execute(
-                    "UPDATE dm_relations SET valid_until=? WHERE edge_id=?",
+                    "UPDATE dm_relations SET valid_until=?, evidence_ids='[]' WHERE edge_id=?",
                     (iso(until), row["edge_id"]),
                 )
             changed += 1

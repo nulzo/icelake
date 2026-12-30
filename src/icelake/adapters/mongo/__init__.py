@@ -14,6 +14,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
+from itertools import batched
 from typing import Any
 
 from icelake.adapters.mongo.mapping import (
@@ -38,11 +39,13 @@ from icelake.governance import fact_fenced, filter_export, generation_map
 from icelake.graph.traversal import cap_incident
 from icelake.lifecycle.forget import select_forgotten_facts
 from icelake.lifecycle.prune import select_prune_victims_by_anchor
+from icelake.lifecycle.retire import Retirement
 from icelake.models.admin import ConsentState, GuildStats, PurgeReport
 from icelake.models.common import Page
 from icelake.models.facts import (
     FactCategory,
     FactHistoryEntry,
+    FactHistoryKind,
     FactRecord,
     MemoryTier,
     ProfileSummary,
@@ -209,6 +212,7 @@ class MongoStore(EvidenceStore):
             [("guild_id", ASC), ("node_type", ASC), ("node_id", ASC)],
         )
         relations = self.db["dm_relations"]
+        await relations.create_index([("guild_id", ASC), ("evidence_ids", ASC)])
         await relations.create_index(
             [("guild_id", ASC), ("dst_type", ASC), ("dst_id", ASC)],
         )
@@ -1020,33 +1024,30 @@ class MongoStore(EvidenceStore):
         fact_id: str,
         until: datetime,
     ) -> int:
-        changed = 0
-        cursor = self.db["dm_relations"].find(
-            {
-                "guild_id": guild_id,
-                "valid_until": None,
-                "evidence_ids": fact_id,
+        return await self._detach(guild_id, [fact_id], until)
+
+    async def _detach(self, guild_id: str, ids: list[str], until: datetime) -> int:
+        remaining = {
+            "$filter": {
+                "input": "$evidence_ids",
+                "cond": {"$not": [{"$in": ["$$this", {"$literal": ids}]}]},
             }
+        }
+        result = await self.db["dm_relations"].update_many(
+            {"guild_id": guild_id, "valid_until": None, "evidence_ids": {"$in": ids}},
+            [
+                {"$set": {"evidence_ids": remaining}},
+                {
+                    "$set": {
+                        "valid_until": {
+                            "$cond": [{"$eq": [{"$size": "$evidence_ids"}, 0]}, _iso(until), None]
+                        },
+                        "weight": {"$multiply": ["$weight", 0.8]},
+                    }
+                },
+            ],
         )
-        async for doc in cursor:
-            remaining = [f for f in doc.get("evidence_ids", []) if f != fact_id]
-            if remaining:
-                await self.db["dm_relations"].update_one(
-                    {"_id": doc["_id"]},
-                    {
-                        "$set": {
-                            "evidence_ids": remaining,
-                            "weight": float(doc.get("weight", 0)) * 0.8,
-                        }
-                    },
-                )
-            else:
-                await self.db["dm_relations"].update_one(
-                    {"_id": doc["_id"]},
-                    {"$set": {"valid_until": _iso(until)}},
-                )
-            changed += 1
-        return changed
+        return int(result.modified_count)
 
     async def entity_stance_edges(
         self,
@@ -1449,12 +1450,44 @@ class MongoStore(EvidenceStore):
             )
         return len(facts)
 
+    async def _retire(
+        self, guild_id: str, victims: tuple[FactRecord, ...], now: datetime, reason: Retirement
+    ) -> int:
+        # One snapshot transaction covers facts, edges and reasons. Keep each write
+        # bounded even after downtime when many facts expire together.
+        for batch in batched(victims, 256):
+            ids = [f.id for f in batch]
+            result = await self.db["dm_facts"].update_many(
+                {"guild_id": guild_id, "_id": {"$in": ids}, **self._ACTIVE},
+                {
+                    "$set": {"valid_until": _iso(now), "updated_at": _iso(now)},
+                    "$inc": {"version": 1},
+                },
+            )
+            if result.modified_count != len(batch):
+                raise StorageUnavailableError("Concurrent memory retirement")
+            await self._detach(guild_id, ids, now)
+            await self.db["dm_history"].insert_many(
+                [
+                    {
+                        "guild_id": guild_id,
+                        "fact_id": f.id,
+                        "at": _iso(now),
+                        "kind": FactHistoryKind.INVALIDATED.value,
+                        "detail": reason.value,
+                        "fact_version": f.version + 1,
+                    }
+                    for f in batch
+                ]
+            )
+        return len(victims)
+
     async def sweep_expired(self, guild_id: str, now: datetime) -> int:
-        result = await self.db["dm_facts"].update_many(
-            {"guild_id": guild_id, "expires_at": {"$ne": None, "$lte": _iso(now)}, **self._ACTIVE},
-            {"$set": {"valid_until": _iso(now), "updated_at": _iso(now)}, "$inc": {"version": 1}},
+        cursor = self.db["dm_facts"].find(
+            {"guild_id": guild_id, "expires_at": {"$ne": None, "$lte": _iso(now)}, **self._ACTIVE}
         )
-        return result.modified_count
+        victims = tuple([fact_from_doc(doc) async for doc in cursor])
+        return await self._retire(guild_id, victims, now, Retirement.EXPIRED)
 
     async def prune_to_caps(
         self,
@@ -1472,16 +1505,7 @@ class MongoStore(EvidenceStore):
             max_per_user=max_per_user,
             max_server=max_server,
         )
-        if not victims:
-            return 0
-        await self.db["dm_facts"].update_many(
-            {"_id": {"$in": [victim.id for victim in victims]}},
-            {
-                "$set": {"valid_until": _iso(now), "updated_at": _iso(now)},
-                "$inc": {"version": 1},
-            },
-        )
-        return len(victims)
+        return await self._retire(guild_id, victims, now, Retirement.PRUNED)
 
     async def apply_forgetting(
         self,
@@ -1491,23 +1515,18 @@ class MongoStore(EvidenceStore):
         retention_floor: float,
         stability_days: float = 1.0,
     ) -> int:
-        docs = await self.db["dm_facts"].find({"guild_id": guild_id, **self._ACTIVE}).to_list(5000)
-        victims = select_forgotten_facts(
-            tuple(fact_from_doc(doc) for doc in docs),
-            now=now,
-            retention_floor=retention_floor,
-            stability_days=stability_days,
-        )
-        if not victims:
-            return 0
-        result = await self.db["dm_facts"].update_many(
-            {"_id": {"$in": [victim.id for victim in victims]}},
-            {
-                "$set": {"valid_until": _iso(now), "updated_at": _iso(now)},
-                "$inc": {"version": 1},
-            },
-        )
-        return result.modified_count
+        # A fixed prefix can starve every later account indefinitely.
+        cursor = self.db["dm_facts"].find({"guild_id": guild_id, **self._ACTIVE})
+        total = 0
+        while docs := await cursor.to_list(256):
+            victims = select_forgotten_facts(
+                tuple(fact_from_doc(doc) for doc in docs),
+                now=now,
+                retention_floor=retention_floor,
+                stability_days=stability_days,
+            )
+            total += await self._retire(guild_id, victims, now, Retirement.FORGOTTEN)
+        return total
 
     async def get_cursor(self, guild_id: str, key: str) -> str | None:
         doc = await self.db["dm_cursors"].find_one(

@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from icelake.api.client import DiscordMemory
 
 _SUBJECT_LIMIT = 8
-_FACT_LIMIT = 500
+_FACT_LIMIT = 1_200
 _GUIDANCE = (
     "[CONVERSATIONAL NAMES]\n"
     "These are sourced addressing preferences, bound to Discord IDs. Use them naturally "
@@ -39,7 +39,7 @@ async def build_name_context(
 ) -> PromptContext:
     """Project names without a model call or a second persistent identity store.
 
-    The 500-fact bound exceeds the default 300 active facts per member. Saturated
+    The bounded scan accommodates larger histories plus manual saves. Saturated
     profiles abstain rather than selecting an outdated preference from a partial scan.
     Only candidate name facts enter the batched, fresh authorization check.
 
@@ -57,13 +57,14 @@ async def build_name_context(
     )
     warnings = (
         (RecallWarning.BUDGET_TRIMMED,)
-        if len(set(user_ids)) > _SUBJECT_LIMIT or any(len(p.items) > _FACT_LIMIT for p in pages)
+        if len(set(user_ids)) > _SUBJECT_LIMIT
+        or any(p.next_cursor or len(p.items) > _FACT_LIMIT for p in pages)
         else ()
     )
     candidates = tuple(
         fact.id
         for page in pages
-        if len(page.items) <= _FACT_LIMIT
+        if not page.next_cursor and len(page.items) <= _FACT_LIMIT
         for fact in page.items
         if name_evidence(fact)
     )

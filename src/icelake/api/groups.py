@@ -270,11 +270,13 @@ class GraphApi:
         await self._gate()
         linked = await self._store.entities_linked_to_users(guild_id)
         refs = twin_refs(user_id, linked)
+        # Stale or restricted proofs must not consume the entire display window.
+        window = max(limit, 512)
         if len(refs) == 1:
-            raw = await self._store.incident_edges(guild_id, refs[0], limit=limit)
+            raw = await self._store.incident_edges(guild_id, refs[0], limit=window)
         else:
-            raw = await self._store.incident_edges_many(guild_id, refs, limit_per_node=limit)
-        return await self._collapse(guild_id, raw, linked=linked)
+            raw = await self._store.incident_edges_many(guild_id, refs, limit_per_node=window)
+        return (await self._collapse(guild_id, raw, linked=linked))[:limit]
 
     async def between(
         self,
@@ -594,27 +596,29 @@ class GraphApi:
             if not frontier:
                 break
             next_frontier: list[NodeRef] = []
-            for batch in batched(frontier, 64):
-                refs = (
-                    *batch,
-                    *(
-                        (NodeType.ENTITY, slug)
-                        for slug, uid in linked.items()
-                        if (NodeType.USER, uid) in batch
-                    ),
-                )
-                raw = await self._store.incident_edges_many(
-                    guild_id, refs, limit_per_node=limit_per_hop
-                )
-                visible = await self._collapse(guild_id, raw, linked=linked)
-                for node, edges in group_incident(batch, visible).items():
-                    key = node_key(node[0].value, node[1])
-                    adjacency[key] = edges[:limit_per_hop]
-                    for edge in adjacency[key]:
-                        child = opposite_endpoint(edge, key)
-                        if child not in visited:
-                            visited.add(child)
-                            next_frontier.append(child)
+            # Expand at most 64 hubs per level. Overscan before filtering,
+            # with a smaller per-node window for broad frontiers.
+            batch = frontier[:64]
+            refs = (
+                *batch,
+                *(
+                    (NodeType.ENTITY, slug)
+                    for slug, uid in linked.items()
+                    if (NodeType.USER, uid) in batch
+                ),
+            )
+            raw = await self._store.incident_edges_many(
+                guild_id, refs, limit_per_node=max(limit_per_hop, min(512, 4096 // len(refs)))
+            )
+            visible = await self._collapse(guild_id, raw, linked=linked)
+            for node, edges in group_incident(batch, visible).items():
+                key = node_key(node[0].value, node[1])
+                adjacency[key] = edges[:limit_per_hop]
+                for edge in adjacency[key]:
+                    child = opposite_endpoint(edge, key)
+                    if child not in visited:
+                        visited.add(child)
+                        next_frontier.append(child)
             frontier = next_frontier
         return hop_neighbors(
             node_key(NodeType.USER.value, user_id),

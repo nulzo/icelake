@@ -10,8 +10,6 @@ from typing import Any
 from icelake.adapters.sqlite.connection import SqliteConnection, dumps, iso
 from icelake.consolidation.validity import summary_is_valid
 from icelake.governance import fact_fenced, filter_export, generation_map
-from icelake.lifecycle.forget import select_forgotten_facts
-from icelake.lifecycle.prune import select_prune_victims_by_anchor
 from icelake.models.admin import ConsentState, GuildStats, PurgeReport
 from icelake.models.common import Page
 from icelake.models.facts import (
@@ -871,76 +869,6 @@ class FactsMixin:
             (iso(accessed_at), iso(accessed_at), guild_id, *ids),
         )
         return len(ids)
-
-    async def sweep_expired(self, guild_id: str, now: datetime) -> int:
-        await self._db.execute(
-            """UPDATE dm_facts SET valid_until=?, updated_at=?, version=version+1
-               WHERE guild_id=? AND expires_at IS NOT NULL AND expires_at<=?
-                 AND valid_until IS NULL AND superseded_by_id IS NULL""",
-            (iso(now), iso(now), guild_id, iso(now)),
-        )
-        row = await self._db.query_one(
-            """SELECT COUNT(*) AS n FROM dm_facts WHERE guild_id=?
-                 AND valid_until=?""",
-            (guild_id, iso(now)),
-        )
-        return int(row["n"]) if row else 0
-
-    async def prune_to_caps(
-        self,
-        guild_id: str,
-        *,
-        max_per_user: int,
-        max_server: int,
-        now: datetime,
-    ) -> int:
-        rows = await self._db.query(
-            """SELECT * FROM dm_facts WHERE guild_id=?
-                 AND valid_until IS NULL AND superseded_by_id IS NULL""",
-            (guild_id,),
-        )
-        victims = select_prune_victims_by_anchor(
-            tuple(record_from_row(row) for row in rows),
-            max_per_user=max_per_user,
-            max_server=max_server,
-        )
-        for victim in victims:
-            await self._db.execute(
-                """UPDATE dm_facts SET valid_until=?, updated_at=?,
-                     version=version+1 WHERE id=?""",
-                (iso(now), iso(now), victim.id),
-            )
-        return len(victims)
-
-    async def apply_forgetting(
-        self,
-        guild_id: str,
-        *,
-        now: datetime,
-        retention_floor: float,
-        stability_days: float = 1.0,
-    ) -> int:
-        rows = await self._db.query(
-            """SELECT * FROM dm_facts
-               WHERE guild_id=? AND valid_until IS NULL
-                 AND superseded_by_id IS NULL""",
-            (guild_id,),
-        )
-        victims = select_forgotten_facts(
-            tuple(record_from_row(row) for row in rows),
-            now=now,
-            retention_floor=retention_floor,
-            stability_days=stability_days,
-        )
-        if not victims:
-            return 0
-        placeholders = ",".join("?" for _ in victims)
-        await self._db.execute(
-            f"""UPDATE dm_facts SET valid_until=?, updated_at=?,
-                 version=version+1 WHERE id IN ({placeholders})""",
-            (iso(now), iso(now), *(victim.id for victim in victims)),
-        )
-        return len(victims)
 
     async def guild_stats(self, guild_id: str) -> GuildStats:
         total_row = await self._db.query_one(

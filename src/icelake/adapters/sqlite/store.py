@@ -12,12 +12,15 @@ from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime
 from pathlib import Path
 
-from icelake.adapters.sqlite.connection import SqliteConnection
+from icelake.adapters.sqlite.connection import SqliteConnection, iso
 from icelake.adapters.sqlite.llm_cache import SqliteLlmCache
 from icelake.adapters.sqlite.queue import SqliteIngestQueue
-from icelake.adapters.sqlite.store_facts import FactsMixin
+from icelake.adapters.sqlite.store_facts import FactsMixin, record_from_row
 from icelake.adapters.sqlite.store_graph import IdentityGraphMixin
 from icelake.adapters.sqlite.vectors import SqliteVectorIndex
+from icelake.lifecycle.forget import select_forgotten_facts
+from icelake.lifecycle.prune import select_prune_victims_by_anchor
+from icelake.lifecycle.retire import Retirement, retire
 from icelake.models.backup import BackupManifest
 from icelake.models.facts import FactRecord
 from icelake.models.graph import EntityRecord, RelationEdge
@@ -49,6 +52,56 @@ class SqliteStore(FactsMixin, IdentityGraphMixin, EvidenceStore):
     async def ping(self) -> bool:
         row = await self._db.query_one("SELECT 1 AS ok")
         return row is not None
+
+    async def sweep_expired(self, guild_id: str, now: datetime) -> int:
+        rows = await self._db.query(
+            """SELECT * FROM dm_facts WHERE guild_id=? AND expires_at<=?
+                 AND valid_until IS NULL AND superseded_by_id IS NULL""",
+            (guild_id, iso(now)),
+        )
+        return await retire(self, map(record_from_row, rows), now, Retirement.EXPIRED)
+
+    async def prune_to_caps(
+        self,
+        guild_id: str,
+        *,
+        max_per_user: int,
+        max_server: int,
+        now: datetime,
+    ) -> int:
+        rows = await self._db.query(
+            """SELECT * FROM dm_facts WHERE guild_id=?
+                 AND valid_until IS NULL AND superseded_by_id IS NULL""",
+            (guild_id,),
+        )
+        victims = select_prune_victims_by_anchor(
+            tuple(record_from_row(row) for row in rows),
+            max_per_user=max_per_user,
+            max_server=max_server,
+        )
+        return await retire(self, victims, now, Retirement.PRUNED)
+
+    async def apply_forgetting(
+        self,
+        guild_id: str,
+        *,
+        now: datetime,
+        retention_floor: float,
+        stability_days: float = 1.0,
+    ) -> int:
+        rows = await self._db.query(
+            """SELECT * FROM dm_facts
+               WHERE guild_id=? AND valid_until IS NULL
+                 AND superseded_by_id IS NULL""",
+            (guild_id,),
+        )
+        victims = select_forgotten_facts(
+            tuple(record_from_row(row) for row in rows),
+            now=now,
+            retention_floor=retention_floor,
+            stability_days=stability_days,
+        )
+        return await retire(self, victims, now, Retirement.FORGOTTEN)
 
     async def pending_projections(
         self, limit: int, *, now: datetime | None = None

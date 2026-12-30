@@ -53,8 +53,15 @@ def group_incident(
         for node in ((edge.src_type, edge.src_id), (edge.dst_type, edge.dst_id)):
             if node in grouped:
                 grouped[node].append(edge)
-    for bucket in grouped.values():
-        bucket.sort(key=lambda edge: -edge.weight)
+    for (kind, uid), bucket in grouped.items():
+        key = node_key(kind.value, uid)
+        # A dozen verbs about one topic should only cost one destination.
+        best: dict[tuple[NodeType, str], RelationEdge] = {}
+        for edge in sorted(bucket, key=lambda e: (-e.weight, e.verb, e.src_id, e.dst_id)):
+            best.setdefault(opposite_endpoint(edge, key), edge)
+        bucket[:] = sorted(
+            best.values(), key=lambda e: opposite_endpoint(e, key)[0] is NodeType.ENTITY
+        )
     return grouped
 
 
@@ -107,7 +114,12 @@ def hop_neighbors(
             visited.add(child_key)
             queue.append((child_key, steps, accumulated + edge.weight))
 
-    return tuple(sorted(results.values(), key=lambda n: -n.strength))
+    return tuple(
+        sorted(
+            results.values(),
+            key=lambda n: (len(n.steps), n.node_type is NodeType.ENTITY, -n.strength, n.node_id),
+        )
+    )
 
 
 def aggregate_stances(

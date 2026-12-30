@@ -196,6 +196,24 @@ async def test_access_failure_has_no_name_and_is_not_an_absence_claim(
     assert result.warnings == (RecallWarning.ACCESS_UNAVAILABLE,)
 
 
+async def test_complete_large_profile_keeps_its_preferred_name(
+    make_client, fixed_clock, monkeypatch
+):
+    client, _ = make_client()
+    fact = await remember_name(client, fixed_clock.now())
+    others = tuple(
+        fact.with_updates(
+            id=str(n), text="An ordinary observation", category=FactCategory.GENERAL, citations=()
+        )
+        for n in range(1000)
+    )
+    read = AsyncMock(return_value=Page(items=(*others, fact)))
+    monkeypatch.setattr(client.facts, "list_for_subject", read)
+    result = await client.name_context(guild_id=GUILD, user_ids=(USER,), audience=AUDIENCE)
+    assert read.call_args.kwargs["limit"] > 1000
+    assert result.names[0].name == "Nolan"
+
+
 async def test_incomplete_profile_abstains_instead_of_using_old_name(
     make_client, fixed_clock, monkeypatch
 ):
