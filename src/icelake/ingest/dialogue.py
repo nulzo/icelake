@@ -102,7 +102,11 @@ def _source(message: StoredMessage) -> SourceRef:
 
 def _render(message: StoredMessage, roster: Roster) -> str:
     return _MENTION.sub(
-        lambda match: roster.token_for(match[1]) or "[participant]", message.content
+        lambda match: (
+            (roster.token_for(match[1]) if match[1] in message.mention_ids else None)
+            or "[participant]"
+        ),
+        re.sub(r"\bp\d+\b", "[literal]", message.content),
     ).replace("\n", " ")
 
 
@@ -147,7 +151,14 @@ class Dialogue:
         supporting.pop(primary.message_id, None)
         return (
             *map(_source, supporting.values()),
-            _source(primary).model_copy(update={"role": SourceRole.PRIMARY}),
+            _source(primary).model_copy(
+                update={
+                    "role": SourceRole.PRIMARY,
+                    "reply_to_message_id": primary.reply_to_message_id
+                    if self.parents.get(primary.message_id)
+                    else None,
+                }
+            ),
         )
 
     def mentions(self, proposal: ProposedFact) -> tuple[str, ...]:
@@ -166,7 +177,7 @@ class Dialogue:
             message = self.messages[index - 1]
             participants.add(message.author_id)
             participants.update(p.author_id for p in self.parents.get(message.message_id, ()))
-        tokens = [proposal.subject_token]
+        tokens = [proposal.subject_token, *re.findall(r"\bp\d+\b", proposal.text)]
         for relation in proposal.relations:
             tokens.extend(t for t in (relation.from_token, relation.to_token) if t)
         return all(t == "server" or roster.user_id_for(t) in participants for t in tokens)

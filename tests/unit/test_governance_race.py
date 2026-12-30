@@ -32,6 +32,8 @@ class GatedLLM:
         self.extraction_calls = 0
 
     async def complete(self, request: ChatRequest) -> ChatResponse:
+        if request.purpose == "citation":
+            return ChatResponse(text='{"supported_ids":[0]}', model=self.model_name)
         if request.purpose != "extraction":
             return ChatResponse(
                 text="{}", prompt_tokens=1, completion_tokens=1, model=self.model_name

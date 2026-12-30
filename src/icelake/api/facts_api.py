@@ -59,6 +59,17 @@ async def _noop_gate_async() -> None:
     """Default no-op lifecycle gate."""
 
 
+def _receipt_sources(refs: tuple[SourceRef, ...]) -> list[dict[str, object]]:
+    # Preserve existing command fingerprints when replaying pre-reply receipts.
+    return [
+        ref.model_dump(
+            mode="json",
+            exclude={"reply_to_message_id"} if ref.reply_to_message_id is None else set(),
+        )
+        for ref in refs
+    ]
+
+
 class FactsApi:
     """Programmatic fact management — the ``memory.facts.*`` namespace."""
 
@@ -169,7 +180,7 @@ class FactsApi:
             "attribution": attribution,
             "entities": [e.model_dump(mode="json") for e in entities],
             "relations": [r.model_dump(mode="json") for r in relations],
-            "source_refs": [r.model_dump(mode="json") for r in source_refs],
+            "source_refs": _receipt_sources(source_refs),
         }
         fingerprint = sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
         replayed = False
@@ -402,7 +413,7 @@ class FactsApi:
                     "id": fact_id,
                     "text": text,
                     "actor": actor_id,
-                    "sources": [r.model_dump(mode="json") for r in source_refs],
+                    "sources": _receipt_sources(source_refs),
                 },
                 sort_keys=True,
             ).encode()

@@ -20,6 +20,7 @@ from icelake.identity.resolver import IdentityResolver
 from icelake.models.admin import MemoryExport, PurgeReport
 from icelake.models.backup import BackupManifest
 from icelake.models.common import Page
+from icelake.models.facts import FactRecord
 from icelake.models.graph import (
     EntityKind,
     EntityUsers,
@@ -32,7 +33,7 @@ from icelake.models.graph import (
 )
 from icelake.models.identity import AliasRecord, AliasSource, Resolution
 from icelake.models.recovery import ProjectionJob
-from icelake.permissions import Audience, AudienceGate
+from icelake.permissions import AccessStatus, Audience, AudienceGate, MemoryAccessError
 from icelake.ports.backup import BackupProvider
 from icelake.ports.clock import Clock, SystemClock
 from icelake.ports.queue import IngestQueue
@@ -73,9 +74,9 @@ class IdentityApi:
             return
         weight = weight_for_source(source, surface=alias)
         await self._store.upsert_alias(guild_id, alias_norm, user_id, source, weight)
-        await self._reconcile_person_entity(guild_id, alias_norm, user_id)
+        await self._reconcile_person_entity(guild_id, alias_norm)
 
-    async def _reconcile_person_entity(self, guild_id: str, alias_norm: str, user_id: str) -> None:
+    async def _reconcile_person_entity(self, guild_id: str, alias_norm: str) -> None:
         """Bridge (or unbridge) a PERSON entity twin as the name's resolution changes.
 
         Extraction can mint a person-entity from a third-party mention before
@@ -91,13 +92,9 @@ class IdentityApi:
         entity = await self._store.get_entity(guild_id, slug)
         if entity is None or entity.kind is not EntityKind.PERSON:
             return
-        resolution = await self._resolver.resolve(guild_id, alias_norm)
-        if resolution.ambiguous or resolution.resolved is None:
-            if entity.linked_user_id is not None:
-                await self._store.link_entity_to_user(guild_id, slug, None)
-            return
-        if entity.linked_user_id is None and resolution.resolved.user_id == user_id:
-            await self._store.link_entity_to_user(guild_id, slug, user_id)
+        owner = await self._resolver.unique_member_alias(guild_id, alias_norm)
+        if entity.linked_user_id != owner:
+            await self._store.link_entity_to_user(guild_id, slug, owner)
 
     async def handle_member_rename(
         self,
@@ -120,7 +117,7 @@ class IdentityApi:
                 AliasSource.DISPLAY_NAME,
                 weight_for_source(AliasSource.DISPLAY_NAME, surface=normalized),
             )
-        await self._reconcile_person_entity(guild_id, normalized, user_id)
+        await self._reconcile_person_entity(guild_id, normalized)
 
     async def aliases_of(self, guild_id: str, user_id: str) -> tuple[AliasRecord, ...]:
         return await self._store.aliases_for_user(guild_id, user_id)
@@ -307,6 +304,36 @@ class GraphApi:
             raw.extend(edge for group in rows for edge in group)
         visible = await self._collapse(guild_id, tuple(raw), linked=linked)
         return tuple(sorted(visible, key=lambda e: (-e.weight, e.src_id, e.verb)))
+
+    async def interaction_facts(
+        self, guild_id: str, user_ids: tuple[str, ...], *, limit_per_user: int = 256
+    ) -> tuple[FactRecord, ...]:
+        """Read visible observations involving these members, including incoming mentions.
+
+        A link is a retrieval hint only. Callers must check the primary author's
+        actual mention or reply before counting any contact.
+        """
+        if self._audience is None:
+            raise MemoryAccessError(AccessStatus.RESTRICTED)
+        if not 1 <= limit_per_user <= 512 or not 1 <= len(user_ids) <= 24:
+            raise ValueError("Request 1-24 members and 1-512 records per member")
+        await self._gate()
+        nodes = tuple((NodeType.USER, uid) for uid in dict.fromkeys(user_ids))
+        rows = await self._store.links_for_nodes(guild_id, nodes, limit_per_node=limit_per_user)
+        now = self._clock.now()
+        records = {
+            fact.id: fact
+            for link, fact in rows
+            if link.node_id in user_ids
+            and fact.guild_id == guild_id
+            and fact.is_active
+            and fact.is_valid_at(now)
+        }
+        eligible = await self._subject_gate.filter_records(guild_id, tuple(records.values()))
+        result = await self._audience_gate.check(guild_id, self._audience, eligible)
+        if result.status is AccessStatus.UNAVAILABLE:
+            raise MemoryAccessError(result.status)
+        return result.facts
 
     async def relations_of(
         self,
@@ -578,6 +605,20 @@ class GraphApi:
         depth: int = 2,
         limit_per_hop: int = 24,
     ) -> tuple[NeighborInfo, ...]:
+        """Discover one representative visible path per destination."""
+        return await self._paths(guild_id, user_id, depth, limit_per_hop, all_relations=False)
+
+    async def knowledge_paths(
+        self, guild_id: str, user_id: str, *, depth: int = 2, limit_per_hop: int = 24
+    ) -> tuple[NeighborInfo, ...]:
+        """Inspect every visible arrow within the bounded neighbourhood, including parallels."""
+        if not 1 <= depth <= 3 or not 1 <= limit_per_hop <= 512:
+            raise ValueError("Request 1-3 hops with 1-512 relations per member")
+        return await self._paths(guild_id, user_id, depth, limit_per_hop, all_relations=True)
+
+    async def _paths(
+        self, guild_id: str, user_id: str, depth: int, limit_per_hop: int, *, all_relations: bool
+    ) -> tuple[NeighborInfo, ...]:
         """Expand one audience-checked frontier at a time, batching storage reads."""
         from icelake.graph.traversal import (
             group_incident,
@@ -611,7 +652,7 @@ class GraphApi:
                 guild_id, refs, limit_per_node=max(limit_per_hop, min(512, 4096 // len(refs)))
             )
             visible = await self._collapse(guild_id, raw, linked=linked)
-            for node, edges in group_incident(batch, visible).items():
+            for node, edges in group_incident(batch, visible, all_relations=all_relations).items():
                 key = node_key(node[0].value, node[1])
                 adjacency[key] = edges[:limit_per_hop]
                 for edge in adjacency[key]:
@@ -625,6 +666,7 @@ class GraphApi:
             adjacency,
             depth=max(1, depth),
             fan_out_per_node=limit_per_hop,
+            all_relations=all_relations,
         )
 
 

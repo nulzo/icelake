@@ -276,6 +276,7 @@ class RecoveryConfig(FrozenModel):
 
 
 class ExtractionConfig(FrozenModel):
+    verify_evidence: bool = True
     min_confidence: float = Field(default=0.55, ge=0.0, le=1.0)
     max_candidates_per_batch: int = Field(default=12, ge=1)
     reconcile_collision_threshold: float = Field(default=0.85, ge=0.5, le=1.0)

@@ -38,6 +38,19 @@ class IdentityResolver:
     def __init__(self, store: MemoryStore) -> None:
         self._store = store
 
+    async def unique_member_alias(self, guild_id: str, name: str) -> str | None:
+        """Require one exact owner for durable links, even if a search would rank one first."""
+        alias = normalize_alias(name)
+        if not is_valid_alias(alias) or looks_like_snowflake(alias):
+            return None
+        records = await self._store.resolve_alias_candidates(
+            guild_id, alias, limit=_ALIAS_CANDIDATE_LIMIT
+        )
+        owners = {record.user_id for record in records}
+        if len(records) >= _ALIAS_CANDIDATE_LIMIT or len(owners) != 1:
+            return None
+        return owners.pop()
+
     async def resolve(self, guild_id: str, identifier: str) -> Resolution:
         """Resolve a name conservatively, leaving ambiguous or truncated matches unresolved."""
         normalized = normalize_alias(identifier)

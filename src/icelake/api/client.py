@@ -320,6 +320,7 @@ class DiscordMemory:
             embedder=self._embedder,
             llm=self._llm,
             reconcile_llm=self._small_llm,
+            verifier_for=lambda guild: self.citation_verifier(guild_id=guild),
             meter=self._meter,
             subject_gate=self._subject_gate,
         )

@@ -30,6 +30,7 @@ from icelake.identity.aliases import (
     is_third_party_name_reference,
     is_valid_alias,
     normalize_alias,
+    strongest_alias,
     weight_for_source,
 )
 from icelake.identity.guards import SubjectGate
@@ -38,6 +39,7 @@ from icelake.ingest.dialogue import Dialogue, reply_chains
 from icelake.ingest.executor import CommitSummary, FactCommitter
 from icelake.ingest.extraction import ExtractionResult, FactExtractor
 from icelake.ingest.gates import batch_worth_extracting, normalize_text
+from icelake.ingest.grounding import bind_candidate, verify_candidates, verify_reinforcements
 from icelake.ingest.reconcile import Reconciler, same_claimant
 from icelake.ingest.retries import RetryState, after_failure, read_retry, save_retry
 from icelake.ingest.roster import Roster
@@ -46,6 +48,7 @@ from icelake.models.events import BatchCompleted, ExtractionFailed
 from icelake.models.facts import FactRecord
 from icelake.models.identity import AliasSource
 from icelake.models.operations import ProposedFact, ReconcileDecision, ReconcileKind
+from icelake.ports.citations import CitationVerifier
 from icelake.ports.clock import Clock, IdGen
 from icelake.ports.llm import ChatLLM, Embedder, Meter
 from icelake.ports.queue import BatchKey, IngestQueue, StoredMessage
@@ -120,6 +123,7 @@ class IngestPipeline:
         llm: ChatLLM | None,
         meter: Meter,
         subject_gate: SubjectGate,
+        verifier_for: Callable[[str], CitationVerifier | None],
         reconcile_llm: ChatLLM | None = None,
     ) -> None:
         self._config = config
@@ -128,7 +132,7 @@ class IngestPipeline:
         self._store = store
         self._vectors = vectors
         self._embedder = embedder
-        self._llm = llm
+        self._verifier_for = verifier_for
         self._meter = meter
         self._subject_gate = subject_gate
         self._extractor = FactExtractor(llm, config.extraction, max_tokens=config.llm.max_tokens)
@@ -525,35 +529,15 @@ class IngestPipeline:
         seen_norms: set[tuple[str | None, str | None, str]] = set()
         candidates = []
         for vetted in result.vetted:
-            if not dialogue.grounded(vetted.proposal, roster):
-                result.rejected.append((vetted.proposal.text, "participant_not_in_sources"))
+            candidate = bind_candidate(vetted.proposal, dialogue, roster)
+            if candidate is None:
+                result.rejected.append((vetted.proposal.text, "identity_or_speaker_conflict"))
                 continue
-            authors = tuple(
-                dict.fromkeys(
-                    messages[index - 1].author_id
-                    for index in vetted.proposal.source_message_indexes
-                )
-            )
-            if vetted.speaker_id is not None and vetted.speaker_id not in authors:
-                result.rejected.append((vetted.proposal.text, "speaker_not_in_sources"))
-                continue
-            if vetted.speaker_id is None and authors:
-                primary_index = tuple(dict.fromkeys(vetted.proposal.source_message_indexes))[-1]
-                vetted.speaker_id = messages[primary_index - 1].author_id
-            bound = vetted.proposal.model_copy(
-                update={"text": roster.bind_names(vetted.proposal.text)},
-            )
-            key_tuple = (vetted.subject_id, vetted.speaker_id, normalize_text(bound.text))
-            if key_tuple in seen_norms:
-                logger.debug(
-                    "in-batch duplicate dropped guild=%s subject=%s text=%r",
-                    guild_id,
-                    vetted.subject_id,
-                    _snippet(bound.text),
-                )
-                continue
-            seen_norms.add(key_tuple)
-            candidates.append((bound, vetted.subject_id, vetted.speaker_id))
+            bound, subject, speaker = candidate
+            key_tuple = (subject, speaker, normalize_text(bound.text))
+            if key_tuple not in seen_norms:
+                seen_norms.add(key_tuple)
+                candidates.append(candidate)
         if await self._consent_revoked(key, snapshot):
             return self._skip_batch(
                 key,
@@ -574,6 +558,14 @@ class IngestPipeline:
                     guild_id,
                     dropped,
                 )
+        verifier = None
+        if candidates and self._config.extraction.verify_evidence:
+            verifier = self._verifier_for(guild_id)
+            if verifier is None:
+                raise RuntimeError("Extraction requires an evidence verifier")
+            candidates = await verify_candidates(candidates, roster, texts, verifier)
+            if await self._consent_revoked(key, snapshot):
+                return self._skip_batch(key, reason="consent_revoked", messages=messages)
         if candidates:
             if not self._config.access.require_audience:
                 await self._mine_fact_aliases(guild_id, candidates)
@@ -583,7 +575,7 @@ class IngestPipeline:
                 candidates=candidates,
                 roster=roster,
                 embeddings_by_text={},
-                batch_embedding=batch_embedding,
+                verifier=verifier,
                 summary=summary,
                 dialogue=dialogue,
                 skip_reconcile=step is BudgetStep.SKIP_RECONCILE,
@@ -707,7 +699,7 @@ class IngestPipeline:
         candidates: list[tuple[ProposedFact, str | None, str | None]],
         roster: Roster,
         embeddings_by_text: dict[str, tuple[float, ...]],
-        batch_embedding: tuple[float, ...] | None,
+        verifier: CitationVerifier | None,
         summary: CommitSummary,
         dialogue: Dialogue,
         skip_reconcile: bool = False,
@@ -745,6 +737,15 @@ class IngestPipeline:
                 plan.collisions, guild_id=guild_id
             )
 
+        confirmed = None
+        if decisions_map and verifier is not None:
+            confirmed = await verify_reinforcements(
+                plan.collisions,
+                decisions_map,
+                roster,
+                dialogue,
+                verifier,
+            )
         if any(not decisions_map.get(index) for index in range(len(plan.collisions))):
             raise RuntimeError(
                 "reconciliation unresolved; batch retained in dead letters for retry"
@@ -853,10 +854,16 @@ class IngestPipeline:
                             None,
                         )
                         if target is not None:
-                            # A semantic match alone cannot independently prove all
-                            # older details. Keep the old proof, bounded as one set.
+                            if confirmed is not None and (index, target.id) not in confirmed:
+                                add_candidate = True
+                                break
+                            # Only independently checked observations can replace old proof.
                             refs = dialogue.citations(collision.candidate)
-                            joint = tuple(dict.fromkeys((*target.citations, *refs)))
+                            joint = (
+                                refs
+                                if confirmed is not None
+                                else tuple(dict.fromkeys((*target.citations, *refs)))
+                            )
                             if not same_context(target, refs) or len(joint) > DISPLAY_REFS:
                                 add_candidate = True
                                 break
@@ -880,7 +887,10 @@ class IngestPipeline:
                         proposal = ProposedFact.model_validate(
                             {
                                 **collision.candidate.model_dump(),
-                                "text": decision.text or collision.candidate.text,
+                                # Never publish unverified prose from the reconciliation pass.
+                                "text": collision.candidate.text
+                                if verifier is not None
+                                else decision.text or collision.candidate.text,
                             }
                         )
                         citations = dialogue.citations(proposal)
@@ -1067,8 +1077,7 @@ class IngestPipeline:
                 for alias in aliases
                 if alias.source in {AliasSource.DISCORD_USERNAME, AliasSource.DISPLAY_NAME}
             )
-            best = max(official, key=lambda r: (r.source.rank, r.weight)) if official else None
-            name = best.alias_norm if best else display_name
+            name = strongest_alias(official) or display_name
             roster.add(user_id, name or "participant")
 
         if author_id:

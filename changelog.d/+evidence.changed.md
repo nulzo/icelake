@@ -1,0 +1,1 @@
+Extraction now checks each proposed fact and directed relationship against its cited messages before saving it. This adds metered citation requests by default. Reconciliation also checks that new evidence supports the existing wording before replacing citations. Review older records separately.

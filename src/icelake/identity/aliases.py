@@ -50,10 +50,13 @@ def weight_for_source(source: AliasSource, surface: str = "") -> float:
 
 
 def strongest_alias(records: tuple[AliasRecord, ...]) -> str | None:
-    """Best operator-facing label among a user's aliases: rank, then weight."""
+    """Best operator-facing label among a user's aliases: rank, weight, then recency."""
     if not records:
         return None
-    return max(records, key=lambda r: (r.source.rank, r.weight)).alias_norm
+    return max(
+        records,
+        key=lambda r: (r.source.rank, r.weight, r.updated_at.isoformat() if r.updated_at else ""),
+    ).alias_norm
 
 
 def combined_confidence(source_rank: int, weight: float, top_weight: float) -> float:

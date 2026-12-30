@@ -1,0 +1,1 @@
+Use `graph.interaction_facts` for audience-checked contact evidence and `graph.knowledge_paths` to inspect distinct actions between the same endpoints. Source snapshots can retain a known reply parent in `reply_to_message_id`. Upgrade all readers and writers together because older strict readers can reject this field.

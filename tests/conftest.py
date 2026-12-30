@@ -121,6 +121,9 @@ class ScriptedLLM:
     async def complete(self, request: ChatRequest) -> ChatResponse:
         self.calls.append(request)
         handler = self.responses.get(request.purpose)
+        if handler is None and request.purpose == "citation":
+            ids = [json.loads(line)["id"] for line in request.messages[-1].content.splitlines()]
+            handler = json.dumps({"supported_ids": ids})
         if handler is None:
             return ChatResponse(
                 text="{}", prompt_tokens=10, completion_tokens=5, model=self.model_name

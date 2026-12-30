@@ -13,7 +13,8 @@ from typing import Protocol
 
 from icelake.graph.relations import compute_edge_weight, polarity_for_verb
 from icelake.identity.aliases import alias_slug, normalize_alias
-from icelake.models.facts import FactRecord
+from icelake.identity.resolver import IdentityResolver
+from icelake.models.facts import FactCategory, FactRecord
 from icelake.models.graph import EdgeKind, EntityKind, LinkRow, NodeType, RelationEdge
 from icelake.models.operations import ProposedEntity, ProposedRelation
 from icelake.ports.store import MemoryStore
@@ -27,20 +28,6 @@ class TokenRoster(Protocol):
     def knows(self, token: str) -> bool: ...
 
     def user_id_for(self, token: str) -> str | None: ...
-
-
-async def _resolve_member_alias(store: MemoryStore, guild_id: str, name: str) -> str | None:
-    """Unique guild member this surface name resolves to, else None.
-
-    Ambiguity never collapses: when the identity ladder cannot pick one
-    member, the name stays an entity (grounded-or-silent).
-    """
-    from icelake.identity.resolver import IdentityResolver
-
-    resolution = await IdentityResolver(store).resolve(guild_id, name)
-    if resolution.ambiguous or resolution.resolved is None:
-        return None
-    return resolution.resolved.user_id
 
 
 class DirectRoster:
@@ -179,16 +166,22 @@ async def _write_relation(
             if user_id:
                 endpoints.append((NodeType.USER, user_id))
                 resolved = True
+        if token and not resolved:
+            return
         if not resolved and name:
-            # A name that uniquely identifies a guild member is that member,
-            # not a new entity twin. This is the identity-collapse rule that
-            # keeps person-to-person edges on user nodes.
+            # Do not turn a technology or place into a member with the same name.
+            # Manual writes and relationship facts may omit an explicit PERSON tag.
             declared = next(
                 (e for e in entities if normalize_alias(e.name) == normalize_alias(name)), None
             )
+            person = (
+                declared.kind is EntityKind.PERSON
+                if declared
+                else fact.category is FactCategory.RELATIONSHIPS or isinstance(roster, DirectRoster)
+            )
             member_id = (
-                await _resolve_member_alias(store, guild_id, name)
-                if declared is None or declared.kind is EntityKind.PERSON
+                await IdentityResolver(store).unique_member_alias(guild_id, name)
+                if person
                 else None
             )
             if member_id is not None:

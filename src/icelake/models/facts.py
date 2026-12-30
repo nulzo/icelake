@@ -113,6 +113,7 @@ class SourceRef(FrozenModel):
     role: SourceRole = SourceRole.SUPPORTING
     revision: str = ""
     observation_id: str = ""
+    reply_to_message_id: str | None = None
 
 
 class FactRecord(FrozenModel):

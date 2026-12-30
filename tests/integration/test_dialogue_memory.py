@@ -40,13 +40,14 @@ async def test_short_reply_is_grounded_in_both_turns(
     child = reply(parent, event_factory(author_id=BOB, display_name="Bob", content="Yes"))
     await memory.observe(child)
     await memory.flush()
-    prompt = llm.calls[-1].messages[-1].content
+    prompt = next(c for c in reversed(llm.calls) if c.purpose == "extraction").messages[-1].content
     assert "[msg:1] p0: Yes" in prompt and f'p1: "{parent.content}"' in prompt
     assert ALICE not in prompt and BOB not in prompt
     facts = await memory.facts.list_for_subject(GUILD, BOB)
     assert len(facts.items) == 1
     assert [c.message_id for c in facts.items[0].citations] == [parent.message_id, child.message_id]
     assert facts.items[0].citations[-1].role is SourceRole.PRIMARY
+    assert facts.items[0].citations[-1].reply_to_message_id == parent.message_id
     assert not (await memory.facts.list_for_subject(GUILD, ALICE)).items
     assert await memory.delete_source(GUILD, parent.message_id) == 1
     assert not (await memory.facts.list_for_subject(GUILD, BOB)).items

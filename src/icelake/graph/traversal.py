@@ -45,7 +45,10 @@ def cap_incident(
 
 
 def group_incident(
-    nodes: Iterable[tuple[NodeType, str]], edges: tuple[RelationEdge, ...]
+    nodes: Iterable[tuple[NodeType, str]],
+    edges: tuple[RelationEdge, ...],
+    *,
+    all_relations: bool = False,
 ) -> dict[tuple[NodeType, str], list[RelationEdge]]:
     """Index both ends of one frontier query, preserving original edge direction."""
     grouped: dict[tuple[NodeType, str], list[RelationEdge]] = {node: [] for node in nodes}
@@ -54,6 +57,9 @@ def group_incident(
             if node in grouped:
                 grouped[node].append(edge)
     for (kind, uid), bucket in grouped.items():
+        if all_relations:
+            bucket.sort(key=lambda e: (-e.weight, e.verb, e.src_id, e.dst_id))
+            continue
         key = node_key(kind.value, uid)
         # A dozen verbs about one topic should only cost one destination.
         best: dict[tuple[NodeType, str], RelationEdge] = {}
@@ -78,6 +84,7 @@ def hop_neighbors(
     *,
     depth: int,
     fan_out_per_node: int,
+    all_relations: bool = False,
 ) -> tuple[NeighborInfo, ...]:
     """Bounded BFS over pre-fetched adjacency lists.
 
@@ -86,7 +93,8 @@ def hop_neighbors(
     mitigation). Every discovered neighbor carries its relation path so callers can
     phrase provenance honestly.
     """
-    results: dict[tuple[str, str], NeighborInfo] = {}
+    results: list[NeighborInfo] = []
+    seen_edges: set[tuple[NodeType, str, str, NodeType, str]] = set()
     visited: set[str] = {seed_key}
     queue: deque[tuple[str, tuple[RelationEdge, ...], float]] = deque([(seed_key, (), 0.0)])
 
@@ -97,7 +105,14 @@ def hop_neighbors(
         for edge in adjacency.get(current_key, [])[:fan_out_per_node]:
             kind, uid = opposite_endpoint(edge, current_key)
             child_key = node_key(kind.value, uid)
-            if child_key in visited:
+            # Debug paths show each recorded arrow once, even if its endpoint
+            # was reached by another route. Only expand the shortest path.
+            if all_relations:
+                identity = (edge.src_type, edge.src_id, edge.verb, edge.dst_type, edge.dst_id)
+                if identity in seen_edges:
+                    continue
+                seen_edges.add(identity)
+            elif child_key in visited:
                 continue
             steps = (*path, edge)
             child = NeighborInfo(
@@ -110,13 +125,15 @@ def hop_neighbors(
                     dict.fromkeys(fid for step in steps for fid in step.evidence_fact_ids)
                 ),
             )
-            results[(kind.value, uid)] = child
+            results.append(child)
+            if child_key in visited:
+                continue
             visited.add(child_key)
             queue.append((child_key, steps, accumulated + edge.weight))
 
     return tuple(
         sorted(
-            results.values(),
+            results,
             key=lambda n: (len(n.steps), n.node_type is NodeType.ENTITY, -n.strength, n.node_id),
         )
     )
